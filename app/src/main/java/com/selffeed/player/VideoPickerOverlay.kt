@@ -116,7 +116,7 @@ class VideoPickerOverlay(context: Context) : FrameLayout(context) {
         chipBar.setPadding(dp(12), dp(0), dp(12), dp(6))
         chipScroll.addView(
             chipBar,
-            HorizontalScrollView.LayoutParams(
+            FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
