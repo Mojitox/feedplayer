@@ -33,6 +33,18 @@ class FeedAdapter(
         return items.subList(from, to).toList()
     }
 
+    /**
+     * 同一位置换一条：条数和顺序都不变，所以不 notify、不重排、不重载整页。
+     * 改了某一格的走法/清单之后用，翻页回来还是新数据。
+     */
+    fun replaceQuietly(oldKey: String, item: FeedItem) {
+        val index = items.indexOfFirst { it.key == oldKey }
+        if (index < 0) return
+        val copy = items.toMutableList()
+        copy[index] = item
+        items = copy
+    }
+
     /** 给列表页用的完整清单 */
     fun allItems(): List<FeedItem> = items
 

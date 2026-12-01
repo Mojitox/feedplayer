@@ -45,12 +45,19 @@ object VideoRepo {
         return found.map { it.second }
     }
 
-    /** 读系统媒体库，按加入时间倒序。 */
-    fun listFromMediaStore(context: Context): List<Uri> {
-        val result = ArrayList<Uri>()
+    /** 媒体库里的一条视频：地址、所在相册、时长 */
+    data class MediaVideo(val uri: Uri, val bucket: String, val durationMs: Long)
+
+    /**
+     * 读系统媒体库，按加入时间倒序。
+     * 带上相册名（BUCKET_DISPLAY_NAME）和时长，选片界面要按相册分组、显示时长。
+     */
+    fun listVideosFromMediaStore(context: Context): List<MediaVideo> {
+        val result = ArrayList<MediaVideo>()
         val projection = arrayOf(
             MediaStore.Video.Media._ID,
-            MediaStore.Video.Media.DISPLAY_NAME
+            MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Video.Media.DURATION
         )
         context.contentResolver.query(
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
@@ -62,16 +69,26 @@ object VideoRepo {
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idColumn)
+                val bucket = if (cursor.isNull(1)) null else cursor.getString(1)
+                val duration = if (cursor.isNull(2)) 0L else cursor.getLong(2)
                 result.add(
-                    ContentUris.withAppendedId(
-                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                        id
+                    MediaVideo(
+                        ContentUris.withAppendedId(
+                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                            id
+                        ),
+                        bucket?.takeIf { it.isNotBlank() } ?: "其他",
+                        duration
                     )
                 )
             }
         }
         return result
     }
+
+    /** 读系统媒体库，只拿地址（老接口，批量导入图片那边还在用同样的写法） */
+    fun listFromMediaStore(context: Context): List<Uri> =
+        listVideosFromMediaStore(context).map { it.uri }
 
     /** 读系统媒体库里的图片，按加入时间倒序，供「批量导入图片」用 */
     fun listImagesFromMediaStore(context: Context, limit: Int = 800): List<Uri> {

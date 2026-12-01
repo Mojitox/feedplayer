@@ -23,6 +23,10 @@ import android.view.WindowManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.ArrayAdapter
+import android.widget.ListView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -37,7 +41,11 @@ import androidx.viewpager2.widget.ViewPager2
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import kotlin.random.Random
+
+/** 格内筛选用的临时范围格以这个前缀命名，和真正置顶的范围格区分开 */
+private const val FILTER_PREFIX = "筛:"
 
 class MainActivity : ComponentActivity() {
 
@@ -56,6 +64,11 @@ class MainActivity : ComponentActivity() {
     private lateinit var btnList: TextView
     private lateinit var playlist: PlaylistOverlay
     private lateinit var imagePicker: ImagePickerOverlay
+    private lateinit var videoPicker: VideoPickerOverlay
+
+    /** 媒体库全量清单 + 用户勾进来的那批（重新打开选片时会勾上） */
+    private var libraryVideos: List<VideoRepo.MediaVideo> = emptyList()
+    private var libraryPicked: MutableSet<Uri> = LinkedHashSet()
     private lateinit var tabFolder: TextView
     private lateinit var tabLibrary: TextView
     private lateinit var tabRecent: TextView
@@ -64,6 +77,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var tabLink: TextView
 
     private var currentPage = 0
+
+    /** 置顶改过、但还没重排（滑到第 1 页或打开列表时才重排，避免打断当前几格） */
+    private var pinDirty = false
     private var gridMode = false
     private var isLandscape = false
     private var source = Source.FOLDER
@@ -219,7 +235,7 @@ class MainActivity : ComponentActivity() {
         btnLock = findViewById(R.id.btnLock)
         btnPip = findViewById(R.id.btnPip)
         btnSearch = findViewById(R.id.btnSearch)
-        btnList = findViewById(R.id.btnList)
+        btnList = findViewById(R.id.tabList)
         tabFolder = findViewById(R.id.tabFolder)
         tabLibrary = findViewById(R.id.tabLibrary)
         tabRecent = findViewById(R.id.tabRecent)
@@ -253,11 +269,29 @@ class MainActivity : ComponentActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT
         )
 
-        // 列表 / 选图盖着的时候，返回键先关这两层，不要直接退出 App
+        // 点「相册」先弹选片层，勾选确认后才进播放列表
+        videoPicker = VideoPickerOverlay(this)
+        videoPicker.onConfirm = { picked ->
+            libraryPicked = picked.toCollection(LinkedHashSet())
+            val list = libraryVideos.filter { it.uri in libraryPicked }.map { FeedItem.Video(it.uri) }
+            applyList(list, "相册里没有勾选视频")
+        }
+        videoPicker.onCancel = { pool.resumeAfterForeground() }
+        (findViewById<ViewGroup>(android.R.id.content)).addView(
+            videoPicker,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+
+        // 列表 / 选图 / 选片盖着的时候，返回键先关这几层，不要直接退出 App
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
                     imagePicker.isShowing() -> imagePicker.hide()
+                    videoPicker.isShowing() -> {
+                        videoPicker.hide()
+                        pool.resumeAfterForeground()
+                    }
                     playlist.isShowing() -> {
                         playlist.hide()
                         pool.resumeAfterForeground()
@@ -280,21 +314,12 @@ class MainActivity : ComponentActivity() {
 
         adapter = FeedAdapter(this) { position, page, items ->
             if (position == currentPage) {
-                page.onCellTap = { index ->
-                    requestAudioFocus()
-                    pool.onCellTap(index)
-                    refreshFavButton()
-                    // 双列时这颗按钮显示的是「当前这一列」的播法
-                    updateSideButtons()
-                }
-                page.onCellDoubleTap = { index -> toggleFavoriteAt(index) }
-                page.onCellMenu = { index -> showCellMenu(index) }
+                wirePage(page)
                 applyPlayModes()
                 pool.attach(page, items)
+                reapplyCellFilters()
             } else {
-                page.onCellTap = null
-                page.onCellDoubleTap = null
-                page.onCellMenu = null
+                unwirePage(page)
             }
         }
         adapter.perPage = perPage()
@@ -306,6 +331,12 @@ class MainActivity : ComponentActivity() {
             override fun onPageSelected(position: Int) {
                 currentPage = position
                 attachPage(position)
+                // 攒着的置顶重排：等滑到最顶上再做，这样不会把正在看的那几格打断
+                if (position == 0 && pinDirty) {
+                    pinDirty = false
+                    // 放到下一帧再重铺，避免滚动动画没走完就 notifyDataSetChanged
+                    pager.post { applyList(baseItems, "列表是空的", 0) }
+                }
             }
         })
 
@@ -690,7 +721,65 @@ class MainActivity : ComponentActivity() {
     private fun setSplitMode(cell: Int, mode: Int) {
         Settings.setSplitMode(this, cell, mode)
         pool.setMode(cell, mode)
+        pool.refreshCellActions()
         updateSideButtons()
+    }
+
+    /** 每格右上角的播法按钮：单循 → 连播 → 随机 循环切换，按格记住 */
+    private fun cycleCellMode(index: Int) {
+        // 置顶格 / 范围格自带清单，这里切的是它自己的走法：单条循环 → 列表顺序 → 列表随机
+        val item = pool.itemAt(index)
+        if (item is FeedItem.Range) {
+            applyRangeMode(index, item, FeedItem.Range.nextMode(item.mode))
+            return
+        }
+        val next = when (pool.modeAt(index)) {
+            PlayerPool.MODE_LOOP -> PlayerPool.MODE_ORDER
+            PlayerPool.MODE_ORDER -> PlayerPool.MODE_RANDOM
+            else -> PlayerPool.MODE_LOOP
+        }
+        Settings.setSplitMode(this, index, next)
+        pool.setMode(index, next)
+        pool.refreshCellActions()
+        updateSideButtons()
+        toast("这一格：${modeLabel(next)}")
+    }
+
+    /** 多格时右侧栏只留「方向锁」「小窗」：♥ 和连播已经交给每格自己 */
+    private fun syncCellChrome() {
+        val visible = if (adapter.perPage == 1) View.VISIBLE else View.GONE
+        btnFav.visibility = visible
+        favCountView.visibility = visible
+        btnAutoNext.visibility = visible
+        // 多格时右侧只剩方向锁/小窗，它们会压在右列画面中间：
+        // 缩小一号、半透明、贴得更靠边，少挡一点画面也少吃掉手指
+        val side = dp(if (adapter.perPage == 1) 46 else 34)
+        val sideAlpha = if (adapter.perPage == 1) 1f else 0.55f
+        arrayOf(btnFav, btnAutoNext, btnLock, btnPip).forEach { button ->
+            val lp = button.layoutParams
+            if (lp.width != side || lp.height != side) {
+                lp.width = side
+                lp.height = side
+                button.layoutParams = lp
+            }
+            button.alpha = sideAlpha
+        }
+        val sideBarView = findViewById<LinearLayout>(R.id.sideBar)
+        val barLp = sideBarView.layoutParams as? android.view.ViewGroup.MarginLayoutParams
+        if (barLp != null) {
+            val end = dp(if (adapter.perPage == 1) 12 else 6)
+            if (barLp.marginEnd != end) {
+                barLp.marginEnd = end
+                sideBarView.layoutParams = barLp
+            }
+        }
+        // 多格时右上那一格自己有一排按钮（☰ ♥ 播法），🔍 就得往下让开，
+        // 不然 40dp 的圆形正好压住那一排最右边的播法按钮，点不动
+        val searchLp = btnSearch.layoutParams as? android.view.ViewGroup.MarginLayoutParams
+        if (searchLp != null) {
+            searchLp.topMargin = dp(if (adapter.perPage > 1) 46 else 12)
+            btnSearch.layoutParams = searchLp
+        }
     }
 
     private fun toggleRotationLock() {
@@ -834,7 +923,7 @@ class MainActivity : ComponentActivity() {
     private fun showCellMenu(index: Int) {
         val item = pool.itemAt(index) ?: return
         if (item is FeedItem.Album) {
-            showAlbumMenu(item)
+            showAlbumMenu(item, index)
             return
         }
         if (item is FeedItem.Range) {
@@ -860,8 +949,9 @@ class MainActivity : ComponentActivity() {
             } else {
                 "播完怎么走：${modeLabel(globalMode())}"
             },
-            if (Pinned.contains(this, item.key)) "取消置顶" else "置顶到最前面",
-            "加成范围格（选一个目录，这一格自己循环）"
+            if (Pinned.containsUri(this, uri)) "取消置顶（从置顶格里删掉这条）" else "置顶（单开一格，循环这一条）",
+            "加成范围格（选一个目录，这一格自己循环）",
+            "音量与亮度（多格也能调）"
         )
 
         AlertDialog.Builder(this)
@@ -894,11 +984,15 @@ class MainActivity : ComponentActivity() {
                     8 -> removeFromList(item)
                     9 -> if (adapter.perPage == 2) showModeDialog(index) else showModeDialog(null)
                     10 -> {
-                        val pinned = Pinned.toggle(this, item)
-                        toast(if (pinned) "已置顶，会排在列表最前面" else "已取消置顶")
-                        refreshList(keepPage = true)
+                        val pinned = Pinned.toggleVideo(this, uri)
+                        pinRefresh()
+                        toast(
+                            if (pinned) "已置顶 · 这一格只有这一条，一直循环"
+                            else "已取消置顶 · 这条从置顶格里拿掉了"
+                        )
                     }
                     11 -> pickRangeFolder.launch(folderIntent())
+                    12 -> showVolumeBrightnessDialog()
                 }
             }
             .show()
@@ -906,30 +1000,440 @@ class MainActivity : ComponentActivity() {
 
     /** 范围格：这一格自带一盘片子，只调这一格自己的事 */
     private fun showRangeMenu(item: FeedItem.Range, index: Int) {
+        if (item.name.startsWith(FILTER_PREFIX)) {
+            showFilterCellMenu(item, index)
+            return
+        }
         val items = arrayOf(
-            if (item.shuffle) "改成顺序播这一格" else "改成随机播这一格",
+            "这一格的列表（${item.uris.size} 条，点这里加删）",
+            "走法：${FeedItem.Range.modeLabel(item.mode)}（点这里切）",
             if (pool.isMuted(index)) "打开这一格的声音" else "静音这一格",
-            "查看这一格的播放列表（${item.uris.size} 条）",
-            "取消置顶（范围还在，重新选目录才能建回来）"
+            "音量与亮度（多格也能调）",
+            if (item.uris.size > 1) "取消置顶（整个列表一起拆）" else "取消置顶（拆掉这一格）"
         )
         AlertDialog.Builder(this)
-            .setTitle("范围格 · ${item.name}")
+            .setTitle("置顶格 · ${item.name}")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> {
-                        val updated = FeedItem.Range(item.name, item.uris, !item.shuffle)
-                        Pinned.replace(this, item.key, updated)
-                        toast(if (updated.shuffle) "这一格改成随机" else "这一格改成顺序")
-                        refreshList(keepPage = true)
+                    0 -> showRangeEditor(index, item)
+                    1 -> applyRangeMode(index, item, FeedItem.Range.nextMode(item.mode))
+                    2 -> {
+                        val nowMuted = pool.toggleMute(index)
+                        toast(if (nowMuted) "这一格已静音" else "这一格已出声")
                     }
+                    3 -> showVolumeBrightnessDialog()
+                    4 -> {
+                        Pinned.remove(this, item.key)
+                        toast("这个置顶格已拆掉")
+                        pinRefresh()
+                    }
+                }
+            }
+            .show()
+    }
+
+    /** 改这一格自己的走法：单条循环 / 列表顺序 / 列表随机 */
+    private fun applyRangeMode(index: Int, item: FeedItem.Range, mode: Int) {
+        val updated = FeedItem.Range(item.name, item.uris, mode)
+        if (item.name.startsWith(FILTER_PREFIX)) {
+            cellFilters[index] = updated
+        } else {
+            Pinned.replace(this, item.key, updated)
+            // 位置不变，只在原地换掉这条，不整页重载
+            adapter.replaceQuietly(item.key, updated)
+        }
+        allItems = allItems.map { if (it.key == item.key) updated else it }
+        pool.showItem(index, updated)
+        pool.refreshCellActions()
+        val label = FeedItem.Range.modeLabel(mode)
+        toast(
+            if (item.uris.size == 1) "这一格只有 1 条，加了内容才看得出「$label」的区别"
+            else "这一格：$label"
+        )
+    }
+
+    // ---------- 每一格自己的列表 ----------
+
+    /**
+     * 统一的多选弹窗：上面一排「全选 / 全不选」，下面是可勾列表。
+     * 勾选状态直接写进外面传进来的 checked 数组，点确定时回调。
+     */
+    private fun showMultiPick(
+        title: String,
+        labels: Array<String>,
+        checked: BooleanArray,
+        hint: String = "",
+        onOk: () -> Unit
+    ) {
+        val listView = ListView(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_list_item_multiple_choice,
+                labels
+            )
+            choiceMode = ListView.CHOICE_MODE_MULTIPLE
+            for (i in labels.indices) setItemChecked(i, checked[i])
+            setOnItemClickListener { _, _, position, _ ->
+                checked[position] = isItemChecked(position)
+            }
+        }
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(2), dp(12), dp(2))
+        }
+        fun actionBtn(label: String, onClick: () -> Unit) {
+            val btn = TextView(this).apply {
+                text = label
+                textSize = 13f
+                setTextColor(0xFF3D7EFF.toInt())
+                setPadding(dp(6), dp(10), dp(18), dp(10))
+                isClickable = true
+                setOnClickListener { onClick() }
+            }
+            bar.addView(btn)
+        }
+        actionBtn("全选") {
+            for (i in labels.indices) {
+                checked[i] = true
+                listView.setItemChecked(i, true)
+            }
+        }
+        actionBtn("全不选") {
+            for (i in labels.indices) {
+                checked[i] = false
+                listView.setItemChecked(i, false)
+            }
+        }
+        if (hint.isNotBlank()) {
+            val tip = TextView(this).apply {
+                text = hint
+                textSize = 11f
+                setTextColor(0xFF999999.toInt())
+            }
+            bar.addView(
+                tip,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            )
+        }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(
+                bar,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+            addView(
+                listView,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(300))
+            )
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(box)
+            .setPositiveButton("确定") { _, _ -> onOk() }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 多格时每格右上角的 ☰：只有置顶格 / 范围格 / 图片组才有 */
+    private fun showCellListEditor(index: Int) {
+        when (val item = pool.itemAt(index)) {
+            is FeedItem.Range ->
+                // 筛出来的临时格不进置顶，加删会写坏存储，这里只给看
+                if (item.name.startsWith(FILTER_PREFIX)) showRangeList(item)
+                else showRangeEditor(index, item)
+
+            is FeedItem.Album -> showAlbumEditor(index, item)
+            is FeedItem.Video -> toast("这条还没建置顶格：⋯ 里先「置顶」")
+            null -> Unit
+        }
+    }
+
+    /** 置顶格 / 范围格的清单：点某条从那条播，添加、删除都在这 */
+    private fun showRangeEditor(index: Int, item: FeedItem.Range) {
+        // 第一行是走法入口，下面才是清单（点一条从那条开始播）
+        val names = (listOf("走法：${FeedItem.Range.modeLabel(item.mode)}（点这里切）") +
+            item.uris.map { "▶ ${FeedItem.nameOf(it)}" }).toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("这一格 · ${item.uris.size} 条")
+            .setItems(names) { _, which ->
+                if (which == 0) {
+                    pickRangeMode(index, item)
+                } else {
+                    pool.jumpRangeTo(index, which - 1)
+                    toast("从第 $which 条开始")
+                }
+            }
+            .setPositiveButton("添加") { _, _ -> addToRange(index, item) }
+            .setNeutralButton("删除") { _, _ -> removeFromRange(index, item) }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    /** 三种走法选一个 */
+    private fun pickRangeMode(index: Int, item: FeedItem.Range) {
+        val modes = intArrayOf(
+            FeedItem.Range.MODE_SINGLE,
+            FeedItem.Range.MODE_ORDER,
+            FeedItem.Range.MODE_RANDOM
+        )
+        val labels = modes.map { FeedItem.Range.modeLabel(it) }.toTypedArray()
+        val checked = modes.indexOf(item.mode).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("这一格怎么走")
+            .setSingleChoiceItems(labels, checked) { dialog, which ->
+                applyRangeMode(index, item, modes[which])
+                dialog.dismiss()
+            }
+            .show()
+    }
+
+    /** 往这一格里加视频：从当前列表里挑，勾几条加几条 */
+    private fun addToRange(index: Int, item: FeedItem.Range) {
+        val candidates = allItems
+            .filterIsInstance<FeedItem.Video>()
+            .filter { it.uri !in item.uris }
+        if (candidates.isEmpty()) {
+            toast("当前列表里没有能加的视频了（可以换来源或加范围格）")
+            return
+        }
+        val labels = candidates.map { FeedItem.nameOf(it.uri) }.toTypedArray()
+        val checked = BooleanArray(candidates.size)
+        showMultiPick("往这一格加视频（${candidates.size} 条可选）", labels, checked, "勾几条加几条") {
+            val add = ArrayList<android.net.Uri>()
+            candidates.forEachIndexed { i, video -> if (checked[i]) add.add(video.uri) }
+            if (add.isEmpty()) {
+                toast("一条都没勾")
+            } else {
+                val updated = FeedItem.Range(item.name, item.uris + add, item.mode)
+                Pinned.replace(this, item.key, updated)
+                toast("这一格现在 ${updated.uris.size} 条")
+                pinRefresh()
+            }
+        }
+    }
+
+    /** 从这一格里删视频；删空了这一格就拆掉 */
+    private fun removeFromRange(index: Int, item: FeedItem.Range) {
+        val labels = item.uris.map { FeedItem.nameOf(it) }.toTypedArray()
+        val checked = BooleanArray(item.uris.size)
+        showMultiPick("从这一格删掉（${item.uris.size} 条）", labels, checked, "勾中的会被删掉") {
+            val left = ArrayList<android.net.Uri>()
+            item.uris.forEachIndexed { i, uri -> if (!checked[i]) left.add(uri) }
+            if (left.size == item.uris.size) {
+                toast("一条都没勾")
+            } else {
+                if (left.isEmpty()) {
+                    Pinned.remove(this, item.key)
+                    toast("这一格的列表空了，置顶格已拆掉")
+                } else {
+                    Pinned.replace(this, item.key, FeedItem.Range(item.name, left, item.mode))
+                    toast("这一格剩 ${left.size} 条")
+                }
+                pinRefresh()
+            }
+        }
+    }
+
+    /** 图片组的清单：加图、删图、停留时长 */
+    private fun showAlbumEditor(index: Int, item: FeedItem.Album) {
+        val names = item.uris.mapIndexed { i, uri -> "${i + 1}. ${FeedItem.nameOf(uri)}" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("这一格 · ${item.uris.size} 张（每张 ${item.intervalMs / 1000} 秒）")
+            .setItems(names) { _, _ ->
+                toast("图片格按顺序轮播，改内容用下面的添加/删除")
+            }
+            .setPositiveButton("添加") { _, _ -> addToAlbum(index, item) }
+            .setNeutralButton("删除") { _, _ -> removeFromAlbum(index, item) }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    /** 往图片格里加图：从当前列表里的图片组挑 */
+    private fun addToAlbum(index: Int, item: FeedItem.Album) {
+        val candidates = ArrayList<android.net.Uri>()
+        allItems.filterIsInstance<FeedItem.Album>().forEach { album ->
+            album.uris.forEach { if (it !in item.uris && it !in candidates) candidates.add(it) }
+        }
+        if (candidates.isEmpty()) {
+            toast("当前列表里没有能加的图片（用「＋图片」再导一批）")
+            return
+        }
+        val labels = candidates.map { FeedItem.nameOf(it) }.toTypedArray()
+        val checked = BooleanArray(candidates.size)
+        showMultiPick("往这一格加图片（${candidates.size} 张可选）", labels, checked, "勾几张加几张") {
+            val add = ArrayList<android.net.Uri>()
+            candidates.forEachIndexed { i, uri -> if (checked[i]) add.add(uri) }
+            if (add.isEmpty()) {
+                toast("一张都没勾")
+            } else {
+                val updated = FeedItem.Album(item.uris + add, item.intervalMs)
+                Pinned.replace(this, item.key, updated)
+                toast("这一格现在 ${updated.uris.size} 张")
+                pinRefresh()
+            }
+        }
+    }
+
+    private fun removeFromAlbum(index: Int, item: FeedItem.Album) {
+        val labels = item.uris.map { FeedItem.nameOf(it) }.toTypedArray()
+        val checked = BooleanArray(item.uris.size)
+        showMultiPick("从这一格删掉（${item.uris.size} 张）", labels, checked, "勾中的会被删掉") {
+            val left = ArrayList<android.net.Uri>()
+            item.uris.forEachIndexed { i, uri -> if (!checked[i]) left.add(uri) }
+            if (left.size == item.uris.size) {
+                toast("一张都没勾")
+            } else {
+                if (left.isEmpty()) {
+                    Pinned.remove(this, item.key)
+                    toast("这一格空了，已拆掉")
+                } else {
+                    Pinned.replace(this, item.key, FeedItem.Album(left, item.intervalMs))
+                    toast("这一格剩 ${left.size} 张")
+                }
+                pinRefresh()
+            }
+        }
+    }
+
+    // ---------- 音量 / 亮度 ----------
+
+    /**
+     * 音量 + 亮度，两条滑条放一个弹窗里。
+     * 多格（双列/宫格）里贴边竖滑已经关掉，这两个只能从菜单进。
+     * 音量走系统媒体音量流，和实体键完全同步；亮度只改本 App 窗口。
+     */
+    private fun showVolumeBrightnessDialog() {
+        val am = audioManager
+        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val windowAttr = window.attributes.screenBrightness
+        val curBright = if (windowAttr >= 0f) windowAttr else systemBrightnessFraction()
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+
+        val volLabel = TextView(this).apply {
+            text = "音量  $curVol / $maxVol（和实体键同步）"
+            textSize = 13f
+            setTextColor(0xFF333333.toInt())
+        }
+        box.addView(volLabel)
+
+        val volBar = SeekBar(this).apply {
+            max = maxVol
+            progress = curVol
+        }
+        volBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
+                volLabel.text = "音量  $value / $maxVol（和实体键同步）"
+                if (fromUser) {
+                    runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0) }
+                }
+            }
+
+            override fun onStartTrackingTouch(bar: SeekBar?) {}
+
+            override fun onStopTrackingTouch(bar: SeekBar?) {}
+        })
+        box.addView(
+            volBar,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val brightLabel = TextView(this).apply {
+            text = "亮度  ${(curBright * 100).roundToInt()}%（只影响本 App）"
+            textSize = 13f
+            setTextColor(0xFF333333.toInt())
+        }
+        box.addView(brightLabel)
+
+        val brightBar = SeekBar(this).apply {
+            max = 100
+            progress = (curBright * 100).roundToInt().coerceIn(0, 100)
+        }
+        brightBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
+                brightLabel.text = "亮度  $value%（只影响本 App）"
+                if (fromUser) applyWindowBrightness(value / 100f)
+            }
+
+            override fun onStartTrackingTouch(bar: SeekBar?) {}
+
+            override fun onStopTrackingTouch(bar: SeekBar?) {}
+        })
+        box.addView(
+            brightBar,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle("音量与亮度")
+            .setView(box)
+            .setPositiveButton("完成", null)
+            .setNeutralButton("亮度跟随系统") { _, _ -> applyWindowBrightness(-1f) }
+            .show()
+    }
+
+    /** value < 0 表示交还给系统亮度 */
+    private fun applyWindowBrightness(value: Float) {
+        val lp = window.attributes
+        lp.screenBrightness = if (value < 0f) {
+            WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        } else {
+            value.coerceIn(0.02f, 1f)
+        }
+        window.attributes = lp
+    }
+
+    /** 系统亮度（0–255）换算成 0–1，取不到就给个中间值 */
+    private fun systemBrightnessFraction(): Float {
+        val value = runCatching {
+            // 全限定名，避免和本工程里的 Settings 撞名
+            android.provider.Settings.System.getInt(
+                contentResolver,
+                android.provider.Settings.System.SCREEN_BRIGHTNESS
+            )
+        }.getOrDefault(128)
+        return (value / 255f).coerceIn(0.05f, 1f)
+    }
+
+    /** 格内筛选（临时范围格）的菜单：没有置顶那些事，只有清除 */
+    private fun showFilterCellMenu(item: FeedItem.Range, index: Int) {
+        val keyword = item.name.removePrefix(FILTER_PREFIX)
+        val items = arrayOf(
+            "走法：${FeedItem.Range.modeLabel(item.mode)}（点这里切）",
+            if (pool.isMuted(index)) "打开这一格的声音" else "静音这一格",
+            "查看这一格的筛选结果（${item.uris.size} 条）",
+            "清掉这一格的筛选（回到整页原片）"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("格内筛选 · $keyword")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> applyRangeMode(index, item, FeedItem.Range.nextMode(item.mode))
                     1 -> {
                         val nowMuted = pool.toggleMute(index)
                         toast(if (nowMuted) "这一格已静音" else "这一格已出声")
                     }
                     2 -> showRangeList(item)
                     3 -> {
-                        Pinned.remove(this, item.key)
-                        toast("已取消这个范围格")
+                        cellFilters[index] = null
+                        toast("第 ${index + 1} 格恢复跟着整页走")
                         refreshList(keepPage = true)
                     }
                 }
@@ -940,7 +1444,7 @@ class MainActivity : ComponentActivity() {
     private fun showRangeList(item: FeedItem.Range) {
         val names = item.uris.map { FeedItem.nameOf(it) }.toTypedArray()
         AlertDialog.Builder(this)
-            .setTitle("${item.name}（${if (item.shuffle) "随机" else "顺序"}）")
+            .setTitle("${item.name}（${FeedItem.Range.modeLabel(item.mode)}）")
             .setItems(names) { _, which ->
                 pool.jumpRangeTo(pool.focusedIndex(), which)
                 toast("这一格从第 ${which + 1} 条开始")
@@ -949,11 +1453,12 @@ class MainActivity : ComponentActivity() {
             .show()
     }
 
-    private fun showAlbumMenu(item: FeedItem.Album) {
+    private fun showAlbumMenu(item: FeedItem.Album, index: Int) {
         val pinned = Pinned.contains(this, item.key)
         val seconds = (item.intervalMs / 1000L).coerceAtLeast(1L)
         val items = arrayOf(
-            if (pinned) "取消置顶" else "置顶到最前面",
+            "这一格的列表（${item.uris.size} 张，点这里加删）",
+            if (pinned) "取消置顶（拆掉这一格）" else "置顶（单开一格，循环这一张/这一组）",
             "每张停留 ${seconds} 秒（点这里改）",
             "移出列表（图片文件不动）"
         )
@@ -961,16 +1466,20 @@ class MainActivity : ComponentActivity() {
             .setTitle(item.displayName)
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> {
+                    0 -> showAlbumEditor(index, item)
+                    1 -> {
                         val nowPinned = Pinned.toggle(this, item)
-                        toast(if (nowPinned) "已置顶" else "已取消置顶")
-                        refreshList(keepPage = true)
+                        pinRefresh()
+                        toast(
+                            if (nowPinned) "已置顶 · 这一格只有这一组图，一直轮播"
+                            else "已取消置顶"
+                        )
                     }
-                    1 -> showIntervalDialog(item)
-                    2 -> {
+                    2 -> showIntervalDialog(item)
+                    3 -> {
                         Pinned.remove(this, item.key)
+                        pinRefresh()
                         toast("已从置顶里移除，图片文件没删")
-                        refreshList(keepPage = true)
                     }
                 }
             }
@@ -998,6 +1507,21 @@ class MainActivity : ComponentActivity() {
     private fun refreshList(keepPage: Boolean) {
         val anchor = if (keepPage) currentPage * adapter.perPage else 0
         applyList(baseItems, "列表是空的", anchor)
+    }
+
+    /**
+     * 置顶 / 取消置顶只改清单，不立刻重排。
+     * 一插入一条，整个列表的格位就全往后挪一位，双列/宫格会出现
+     * 「当前这四格全部重载、播放从头开始，而置顶那条被挤到第 1 页去了」。
+     * 所以：不在第 1 页就先记着，等滑到最顶上再重排，等一下就能看到置顶那条在最前面。
+     */
+    private fun pinRefresh() {
+        if (currentPage == 0) {
+            pinDirty = false
+            applyList(baseItems, "列表是空的", 0)
+        } else {
+            pinDirty = true
+        }
     }
 
     private fun showSpeedMenu(index: Int) {
@@ -1061,7 +1585,11 @@ class MainActivity : ComponentActivity() {
     private fun removeFromList(target: FeedItem) {
         val anchor = currentPage * adapter.perPage
         // 置顶里的东西也从置顶清单里拿掉，不然刷新一下又回来了
-        if (Pinned.contains(this, target.key)) Pinned.remove(this, target.key)
+        if (Pinned.contains(this, target.key)) {
+            Pinned.remove(this, target.key)
+        } else if (target is FeedItem.Video) {
+            Pinned.stackOf(this, target.uri)?.let { Pinned.removeUri(this, it, target.uri) }
+        }
         val left = baseItems.filter { it.key != target.key }
         toast("已从当前列表移除，文件没删")
         applyList(left, "列表已经空了", anchor)
@@ -1111,11 +1639,14 @@ class MainActivity : ComponentActivity() {
 
     private fun relayout(firstVideoIndex: Int) {
         val newPer = perPage()
+        // 换布局后「第几格」的含义变了，格内筛选作废
+        cellFilters.fill(null)
         adapter.perPage = newPer
         adapter.notifyDataSetChanged()
         setTabHighlight()
         applyPlayModes()
         updateSideButtons()
+        syncCellChrome()
 
         if (adapter.itemCount == 0) {
             hintView.visibility = View.VISIBLE
@@ -1149,13 +1680,52 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * 一格一组的点击回调，只有「当前这一页」才接上。
+     * ViewPager2 会提前 bind 下一页（那时它不是 currentPage，回调被清空），
+     * 那一页翻上来之后必须重新接一次，不然四格的 ⋯ / ♥ / ☰ 全是死的。
+     */
+    private fun wirePage(page: PageView) {
+        page.onCellTap = { index ->
+            requestAudioFocus()
+            pool.onCellTap(index)
+            refreshFavButton()
+            // 多格时这颗按钮显示的是「当前这一格」的播法
+            updateSideButtons()
+        }
+        page.onCellDoubleTap = { index ->
+            toggleFavoriteAt(index)
+            pool.refreshCellActions()
+        }
+        page.onCellMenu = { index -> showCellMenu(index) }
+        page.onCellFav = { index ->
+            toggleFavoriteAt(index)
+            pool.refreshCellActions()
+        }
+        page.onCellMode = { index -> cycleCellMode(index) }
+        page.onCellList = { index -> showCellListEditor(index) }
+    }
+
+    private fun unwirePage(page: PageView) {
+        page.onCellTap = null
+        page.onCellDoubleTap = null
+        page.onCellMenu = null
+        page.onCellFav = null
+        page.onCellMode = null
+        page.onCellList = null
+    }
+
     private fun attachPage(position: Int, allowRetry: Boolean = true) {
         val recycler = pager.getChildAt(0) as? RecyclerView
         val holder = recycler?.findViewHolderForAdapterPosition(position) as? FeedAdapter.PageHolder
         if (holder != null) {
             requestAudioFocus()
             applyPlayModes()
+            // 这一页现在是当前页了：回调必须重新接上（它可能是在后台被 bind 的）
+            wirePage(holder.page)
             pool.attach(holder.page, adapter.itemsFor(position))
+            // 每一格自己的筛选要重新套回去，否则一翻页就丢
+            reapplyCellFilters()
             refreshFavButton()
             updateSideButtons()
         } else if (allowRetry) {
@@ -1163,14 +1733,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 打开缩略图列表：先暂停，选一条就跳过去接着播 */
+    /** 打开缩略图列表：先暂停，按文件夹分组显示，选一条就跳过去接着播 */
     private fun openPlaylist() {
         if (allItems.isEmpty()) {
             toast("列表还空着，先选个目录或相册")
             return
         }
         pool.pauseAll()
-        playlist.show(allItems, currentPage * adapter.perPage)
+        val list = allItems
+        val start = currentPage * adapter.perPage
+        // 分组要给媒体库查一次相册名，放后台算，算完再弹
+        lifecycleScope.launch {
+            val sections = withContext(Dispatchers.IO) {
+                FolderIndex.sections(this@MainActivity, list)
+            }
+            if (sections.isEmpty()) return@launch
+            playlist.showSections(sections, start)
+        }
     }
 
     /** 按全局序号跳到某一条：换算成第几页，直接用 setCurrentItem */
@@ -1211,7 +1790,11 @@ class MainActivity : ComponentActivity() {
         AlertDialog.Builder(this)
             .setTitle("「$name」这一格怎么走")
             .setItems(choices) { _, which ->
-                val item = FeedItem.Range(name, uris, shuffle = which == 1)
+                val item = FeedItem.Range(
+                    name,
+                    uris,
+                    if (which == 1) FeedItem.Range.MODE_RANDOM else FeedItem.Range.MODE_ORDER
+                )
                 Pinned.addLast(this, item)
                 toast("已加成范围格，排在列表最前面")
                 playlist.hide()
@@ -1347,31 +1930,53 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 点「相册」：先读全量清单，再让用户勾——不勾就不往播放列表里塞东西 */
     private fun loadMediaLibrary() {
-        showHint("正在读取相册…")
+        toast("正在读取相册…")
         lifecycleScope.launch {
             val list = withContext(Dispatchers.IO) {
-                VideoRepo.listFromMediaStore(this@MainActivity)
+                VideoRepo.listVideosFromMediaStore(this@MainActivity)
             }
-            applyList(FeedItem.videos(list), "相册里没有视频")
+            if (list.isEmpty()) {
+                toast("相册里没有视频")
+                return@launch
+            }
+            libraryVideos = list
+            pool.pauseAll()
+            videoPicker.show(list, libraryPicked)
         }
     }
 
-    /** 置顶的东西永远排在最前面，列表里重复的那条就去掉，避免刷到两遍 */
+    /** 置顶格永远排在最前面；已经在置顶格里的视频，主列表里那条就去掉，避免刷到两遍 */
     private fun withPinned(list: List<FeedItem>): List<FeedItem> {
         val pinned = Pinned.all(this)
         if (pinned.isEmpty()) return list
         val pinnedKeys = pinned.map { it.key }.toHashSet()
-        return pinned + list.filter { it.key !in pinnedKeys }
+        val pinnedUris = HashSet<android.net.Uri>()
+        pinned.forEach { item ->
+            when (item) {
+                is FeedItem.Range -> pinnedUris.addAll(item.uris)
+                is FeedItem.Album -> pinnedUris.addAll(item.uris)
+                is FeedItem.Video -> pinnedUris.add(item.uri)
+            }
+        }
+        return pinned + list.filter { item ->
+            item.key !in pinnedKeys && !(item is FeedItem.Video && item.uri in pinnedUris)
+        }
     }
 
     private fun applyList(list: List<FeedItem>, emptyMessage: String, anchorIndex: Int = 0) {
         baseItems = list
         filterText = ""
+        // 整份列表重铺了一次，攒着的置顶也一起生效了
+        pinDirty = false
+        // 整份列表换了，格内筛选跟着作废
+        cellFilters.fill(null)
         val display = withPinned(list)
+        adapter.perPage = perPage()
+        syncCellChrome()
         if (display.isEmpty()) {
             allItems = emptyList()
-            adapter.perPage = perPage()
             adapter.submit(emptyList())
             showHint(emptyMessage)
             refreshFavButton()
@@ -1379,7 +1984,6 @@ class MainActivity : ComponentActivity() {
         }
         allItems = display
         hintView.visibility = View.GONE
-        adapter.perPage = perPage()
         adapter.submit(display)
 
         val pos = (anchorIndex / adapter.perPage)
@@ -1396,11 +2000,96 @@ class MainActivity : ComponentActivity() {
 
     // ---------- 按文件名筛选 ----------
 
+    /** 双列 / 宫格里每一格自己的筛选（null = 这一格不筛，跟着整页走） */
+    private val cellFilters = arrayOfNulls<FeedItem.Range>(PlayerPool.MAX_PLAYERS)
+
     private fun showSearchDialog() {
         if (baseItems.isEmpty()) {
             toast("当前列表是空的")
             return
         }
+        // 多格：先问筛哪一格，单独筛只影响那一格，另一格照原列表走
+        if (adapter.perPage > 1) {
+            val labels = ArrayList<String>()
+            for (i in 0 until adapter.perPage) labels.add("只筛第 ${i + 1} 格")
+            labels.add("整页一起筛（两列都变）")
+            AlertDialog.Builder(this)
+                .setTitle("放大镜筛哪一格")
+                .setItems(labels.toTypedArray()) { _, which ->
+                    if (which >= adapter.perPage) showGlobalSearchDialog() else showCellSearchDialog(which)
+                }
+                .show()
+            return
+        }
+        showGlobalSearchDialog()
+    }
+
+    /** 只筛某一格：在这一格自己的轨道（第 1/3/5… 条 或 第 2/4/6… 条）里挑名字匹配的 */
+    private fun showCellSearchDialog(cell: Int) {
+        val input = EditText(this).apply {
+            hint = "输入文件名里的关键字"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setText(cellFilters.getOrNull(cell)?.name?.removePrefix(FILTER_PREFIX).orEmpty())
+            setSelection(text.length)
+            setPadding(40, 30, 40, 30)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("只筛第 ${cell + 1} 格")
+            .setView(input)
+            .setPositiveButton("筛这一格") { _, _ ->
+                applyCellFilter(cell, input.text.toString())
+            }
+            .setNeutralButton("清掉这一格的筛选") { _, _ ->
+                cellFilters[cell] = null
+                toast("第 ${cell + 1} 格恢复跟着整页走")
+                refreshList(keepPage = true)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun applyCellFilter(cell: Int, query: String) {
+        val keyword = query.trim()
+        if (keyword.isEmpty()) {
+            cellFilters[cell] = null
+            refreshList(keepPage = true)
+            return
+        }
+        val step = adapter.perPage.coerceAtLeast(1)
+        val track = allItems.filterIndexed { index, _ -> index % step == cell }
+        val hits = track.filter { it.displayName.contains(keyword, ignoreCase = true) }
+        val uris = hits.mapNotNull { item ->
+            when (item) {
+                is FeedItem.Video -> item.uri
+                is FeedItem.Range -> item.uris.firstOrNull()
+                is FeedItem.Album -> item.uris.firstOrNull()
+            }
+        }
+        if (uris.isEmpty()) {
+            toast("这一格里没有名字含「$keyword」的")
+            return
+        }
+        val range = FeedItem.Range(
+            "$FILTER_PREFIX$keyword",
+            uris,
+            FeedItem.Range.MODE_ORDER
+        )
+        cellFilters[cell] = range
+        pool.showItem(cell, range)
+        toast("第 ${cell + 1} 格只放匹配的 ${uris.size} 条")
+    }
+
+    /** 换页 / 换布局后，把每一格自己的筛选重新套回去 */
+    private fun reapplyCellFilters() {
+        val pane = adapter.perPage
+        for (index in 0 until pane) {
+            val filter = cellFilters.getOrNull(index) ?: continue
+            if (index >= allItems.size || index >= (PlayerPool.MAX_PLAYERS)) continue
+            pool.showItem(index, filter)
+        }
+    }
+
+    private fun showGlobalSearchDialog() {
         val input = EditText(this).apply {
             hint = "输入文件名里的关键字"
             inputType = InputType.TYPE_CLASS_TEXT
@@ -1435,6 +2124,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showFiltered(list: List<FeedItem>) {
+        // 整页一起筛了，格内筛选作废，避免两套筛选打架
+        cellFilters.fill(null)
         val display = withPinned(list)
         if (display.isEmpty()) {
             allItems = emptyList()

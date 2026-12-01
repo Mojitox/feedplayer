@@ -53,15 +53,28 @@ class ImagePickerOverlay(context: Context) : FrameLayout(context) {
         val selectAll = TextView(context).apply {
             text = "全选"
             setTextColor(0xCCFFFFFF.toInt())
-            textSize = 14f
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            textSize = 13f
+            setPadding(dp(8), dp(8), dp(8), dp(8))
             setOnClickListener {
-                if (selected.size == items.size) selected.clear() else selected.addAll(items)
+                selected.addAll(items)
                 adapter.notifyDataSetChanged()
                 refreshTitle()
             }
         }
         header.addView(selectAll)
+
+        val selectNone = TextView(context).apply {
+            text = "全不选"
+            setTextColor(0xCCFFFFFF.toInt())
+            textSize = 13f
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setOnClickListener {
+                selected.clear()
+                adapter.notifyDataSetChanged()
+                refreshTitle()
+            }
+        }
+        header.addView(selectNone)
 
         val cancel = TextView(context).apply {
             text = "取消"

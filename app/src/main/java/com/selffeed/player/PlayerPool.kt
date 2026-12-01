@@ -19,9 +19,9 @@ import kotlin.random.Random
  * 四格里放两张图反而比四路 1080p 轻松得多。
  *
  * 声音规则：
- *  - 单列（1 格）：默认有声
- *  - 多格（2/4 格）：默认全部静音，点哪一格哪一格出声
- *  - 模式切换时才重置默认值，同一模式内翻页会保留用户的选择
+ *  - 默认全部静音（1 格、2 格、4 格都一样），进来先不出声
+ *  - 点哪一格哪一格出声，开始播放时声音自动切到这一格
+ *  - 模式切换时才重置默认值（回到全静音），同一模式内翻页会保留用户的选择
  */
 class PlayerPool(private val context: Context) {
 
@@ -106,10 +106,11 @@ class PlayerPool(private val context: Context) {
         val useCount = minOf(items.size, page.paneCount, MAX_PLAYERS)
         if (focused >= useCount) focused = 0
 
-        // 只有格数变化时才重置声音默认值，同一模式里翻页不打断用户的选择
+        // 声音默认全关（单列也一样），点哪一格才哪一格出声；
+        // 只有格数变化时才重置默认值，同一模式里翻页保留用户的选择
         if (page.paneCount != lastPaneCount) {
             lastPaneCount = page.paneCount
-            muted.fill(page.paneCount > 1)
+            muted.fill(true)
         }
 
         players.forEachIndexed { index, player ->
@@ -143,6 +144,42 @@ class PlayerPool(private val context: Context) {
         }
 
         applyVolumes()
+        refreshCellActions()
+    }
+
+    /** 把每格右上角的 ♥ 状态和播法文字刷一遍（收藏变了、播法变了、换片了都调） */
+    fun refreshCellActions() {
+        val page = boundPage ?: return
+        val useCount = minOf(boundItems.size, page.paneCount, MAX_PLAYERS)
+        for (index in 0 until useCount) {
+            val cell = page.cells.getOrNull(index) ?: continue
+            val uri = cellPlaying.getOrNull(index)
+            cell.setFavState(uri != null && Favorites.contains(context, uri))
+            cell.setModeText(modeText(index))
+            // 只有自带清单的格（置顶格 / 范围格 / 图片组）才有 ☰
+            val item = cellItems.getOrNull(index)
+            cell.setListVisible(item is FeedItem.Range || item is FeedItem.Album)
+        }
+        for (index in useCount until MAX_PLAYERS) {
+            page.cells.getOrNull(index)?.setListVisible(false)
+        }
+    }
+
+    private fun modeText(index: Int): String {
+        // 置顶格 / 范围格自带清单，按钮显示的是它自己的走法
+        val item = cellItems.getOrNull(index)
+        if (item is FeedItem.Range && rangeActive()) {
+            return when (item.mode) {
+                FeedItem.Range.MODE_SINGLE -> "单条"
+                FeedItem.Range.MODE_RANDOM -> "随机"
+                else -> "顺序"
+            }
+        }
+        return when (modeAt(index)) {
+            MODE_ORDER -> "连播"
+            MODE_RANDOM -> "随机"
+            else -> "单循"
+        }
     }
 
     /** 把一个视频挂到格子上，续播、默认倍速、ENDED 复位都在这里 */
@@ -174,7 +211,11 @@ class PlayerPool(private val context: Context) {
         cell.player = player
         if (reset) {
             val saved = rangePositions[item.key]
-            rangeCursor[index] = saved ?: if (item.shuffle) Random.nextInt(item.uris.size) else 0
+            rangeCursor[index] = when {
+                saved != null -> saved
+                item.mode == FeedItem.Range.MODE_RANDOM -> Random.nextInt(item.uris.size)
+                else -> 0
+            }
         }
         rangeCursor[index] = rangeCursor[index].coerceIn(0, item.uris.size - 1)
         rangePositions[item.key] = rangeCursor[index]
@@ -185,21 +226,22 @@ class PlayerPool(private val context: Context) {
         cell.showLabel(rangeLabel(item, rangeCursor[index]))
     }
 
-    /** 范围格播完了：在自己清单里换下一条 */
+    /** 范围格播完了：按这一格自己的走法决定换不换片 */
     fun advanceRangeAt(index: Int) {
         val item = cellItems.getOrNull(index) as? FeedItem.Range ?: return
         val player = players.getOrNull(index) ?: return
         val cell = boundPage?.cells?.getOrNull(index) ?: return
         if (item.uris.isEmpty()) return
 
-        if (item.uris.size == 1) {
+        // 单条循环 / 只有一条：原地重来
+        if (item.uris.size == 1 || item.mode == FeedItem.Range.MODE_SINGLE) {
             player.seekTo(0)
             player.play()
             return
         }
 
         saveProgressAt(index)
-        var next = if (item.shuffle) {
+        var next = if (item.mode == FeedItem.Range.MODE_RANDOM) {
             Random.nextInt(item.uris.size)
         } else {
             (rangeCursor[index] + 1) % item.uris.size
@@ -222,6 +264,7 @@ class PlayerPool(private val context: Context) {
         cellPlaying[index] = uri
         playUri(index, player, uri)
         cell.showLabel(rangeLabel(item, target))
+        refreshCellActions()
     }
 
     private fun rangeLabel(item: FeedItem.Range, cursor: Int): String =
@@ -273,7 +316,13 @@ class PlayerPool(private val context: Context) {
         val item = cellItems.getOrNull(index)
         val repeatOne = when (item) {
             is FeedItem.Album -> false
-            is FeedItem.Range -> !rangeActive() && modeAt(index) == MODE_LOOP
+            // 多格里按这一格自己的走法；单条循环交给播放器自己绕回去
+            is FeedItem.Range -> if (rangeActive()) {
+                item.mode == FeedItem.Range.MODE_SINGLE
+            } else {
+                modeAt(index) == MODE_LOOP
+            }
+
             else -> modeAt(index) == MODE_LOOP
         }
         players[index].repeatMode =
@@ -396,6 +445,7 @@ class PlayerPool(private val context: Context) {
 
             is FeedItem.Range -> bindRange(index, cell, player, item, reset = true)
         }
+        refreshCellActions()
     }
 
     /** 改了默认倍速之后，把已经在播的几路也立刻切过去 */

@@ -27,6 +27,13 @@ class PageView(context: Context) : FrameLayout(context) {
     var onCellDoubleTap: ((Int) -> Unit)? = null
     var onCellMenu: ((Int) -> Unit)? = null
 
+    /** 多格时每格自己的 ♥ 和播法按钮 */
+    var onCellFav: ((Int) -> Unit)? = null
+    var onCellMode: ((Int) -> Unit)? = null
+
+    /** 多格时每格自己的 ☰ 列表按钮（置顶格才显示） */
+    var onCellList: ((Int) -> Unit)? = null
+
     var paneCount: Int = 0
         private set
 
@@ -49,6 +56,9 @@ class PageView(context: Context) : FrameLayout(context) {
             cell.onTap = { onCellTap?.invoke(index) }
             cell.onDoubleTap = { onCellDoubleTap?.invoke(index) }
             cell.onMenuClick = { onCellMenu?.invoke(index) }
+            cell.onFavClick = { onCellFav?.invoke(index) }
+            cell.onModeClick = { onCellMode?.invoke(index) }
+            cell.onListClick = { onCellList?.invoke(index) }
         }
 
         setPaneCount(1)
@@ -87,6 +97,10 @@ class PageView(context: Context) : FrameLayout(context) {
         row1.visibility = if (safe == 4) VISIBLE else GONE
         cells.forEachIndexed { index, cell ->
             cell.visibility = if (index < safe) VISIBLE else GONE
+            // 只有单列才保留贴边调亮度/音量：多格时格子小，边带占半格，翻页必误触
+            cell.edgeAdjust = safe == 1
+            // 多格时每格右上角露出 ♥ 和播法
+            cell.setCellActionsVisible(safe > 1)
         }
         // 格数一变，「自动」模式的铺满/完整结论也可能变
         applyFillMode()

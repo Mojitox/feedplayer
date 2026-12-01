@@ -9,6 +9,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
@@ -40,6 +41,16 @@ class VideoCell(context: Context) : FrameLayout(context) {
     private val pauseIcon = ImageView(context)
     private val menuButton = TextView(context)
     private val adjustHud = AdjustHud(context)
+
+    /** 多格时每格自己的小操作条：☰ 这一格的列表 + ♥ 收藏 + 播法（单循/连播/随机） */
+    private val cellBar = LinearLayout(context)
+    private val listButton = TextView(context)
+    private val heartButton = TextView(context)
+    private val modeButton = TextView(context)
+
+    var onFavClick: (() -> Unit)? = null
+    var onModeClick: (() -> Unit)? = null
+    var onListClick: (() -> Unit)? = null
 
     private var aspect = 0f
     private var longPressed = false
@@ -292,6 +303,53 @@ class VideoCell(context: Context) : FrameLayout(context) {
         menuParams.setMargins(dp(8), dp(8), 0, 0)
         addView(menuButton, menuParams)
 
+        // 多格时每格自己的操作条（右上角）：♥ 收藏 + 播法，只在双列/宫格显示
+        cellBar.orientation = LinearLayout.HORIZONTAL
+        cellBar.gravity = Gravity.CENTER_VERTICAL
+        cellBar.visibility = GONE
+
+        // 置顶格 / 范围格 / 图片组才有这个按钮：打开这一格自己的列表，加删都在这
+        listButton.text = "☰"
+        listButton.textSize = 13f
+        listButton.setTextColor(0xE6FFFFFF.toInt())
+        listButton.gravity = Gravity.CENTER
+        listButton.background = resources.getDrawable(R.drawable.bg_circle, null)
+        listButton.isClickable = true
+        listButton.setOnClickListener { onListClick?.invoke() }
+        listButton.visibility = GONE
+        cellBar.addView(listButton, LinearLayout.LayoutParams(dp(30), dp(30)))
+
+        heartButton.text = "♡"
+        heartButton.textSize = 15f
+        heartButton.setTextColor(0xE6FFFFFF.toInt())
+        heartButton.gravity = Gravity.CENTER
+        heartButton.background = resources.getDrawable(R.drawable.bg_circle, null)
+        heartButton.isClickable = true
+        heartButton.setOnClickListener { onFavClick?.invoke() }
+        cellBar.addView(heartButton, LinearLayout.LayoutParams(dp(30), dp(30)))
+
+        modeButton.textSize = 10f
+        modeButton.setTextColor(0xE6FFFFFF.toInt())
+        modeButton.gravity = Gravity.CENTER
+        modeButton.background = resources.getDrawable(R.drawable.bg_circle, null)
+        modeButton.setPadding(dp(6), 0, dp(6), 0)
+        modeButton.isClickable = true
+        modeButton.setOnClickListener { onModeClick?.invoke() }
+        val modeParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            dp(30)
+        )
+        modeParams.setMargins(dp(6), 0, 0, 0)
+        cellBar.addView(modeButton, modeParams)
+
+        val barParams = LayoutParams(
+            LayoutParams.WRAP_CONTENT,
+            LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END
+        )
+        barParams.setMargins(0, dp(8), dp(8), 0)
+        addView(cellBar, barParams)
+
         // 竖滑调音量/亮度时浮在中间的竖条，放在最上层
         adjustHud.visibility = GONE
         addView(adjustHud, LayoutParams(dp(92), dp(190), Gravity.CENTER))
@@ -330,6 +388,34 @@ class VideoCell(context: Context) : FrameLayout(context) {
         super.onDetachedFromWindow()
     }
 
+    /**
+     * 贴边竖滑调亮度/音量。多格（双列 / 宫格）时由 PageView 关掉：
+     * 一格才半屏宽，48dp 的边带能占掉整格一半，翻页时极容易误触。
+     */
+    var edgeAdjust = true
+
+    /** 多格才显示每格自己的 ♥ / 播法 */
+    fun setCellActionsVisible(show: Boolean) {
+        cellBar.visibility = if (show) VISIBLE else GONE
+    }
+
+    /** 这一格自带清单（置顶格 / 范围格 / 图片组）时露出 ☰ */
+    fun setListVisible(show: Boolean) {
+        listButton.visibility = if (show) VISIBLE else GONE
+    }
+
+    fun setFavState(on: Boolean) {
+        heartButton.text = if (on) "♥" else "♡"
+        heartButton.setTextColor(if (on) 0xFFFF4D6D.toInt() else 0xE6FFFFFF.toInt())
+    }
+
+    fun setModeText(text: String) {
+        modeButton.text = text
+        modeButton.setTextColor(
+            if (text == "单循") 0x80FFFFFF.toInt() else 0xE6FFFFFF.toInt()
+        )
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -341,7 +427,7 @@ class VideoCell(context: Context) : FrameLayout(context) {
                 adjustDownY = event.y
                 scrubTargetMs = 0L
                 // 从左右两条边起手的竖滑用来调亮度/音量，这条手势不让翻页抢走
-                adjustZone = zoneOf(event.x)
+                adjustZone = if (edgeAdjust) zoneOf(event.x) else ADJUST_NONE
                 if (adjustZone != ADJUST_NONE) {
                     parent?.requestDisallowInterceptTouchEvent(true)
                 }
@@ -353,8 +439,8 @@ class VideoCell(context: Context) : FrameLayout(context) {
                     val dx = event.x - downX
                     val dy = event.y - downY
                     if (adjustKind == ADJUST_NONE && adjustZone != ADJUST_NONE &&
-                        kotlin.math.abs(dy) > touchSlop &&
-                        kotlin.math.abs(dy) > kotlin.math.abs(dx)
+                        kotlin.math.abs(dy) > touchSlop * 2 &&
+                        kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.6f
                     ) {
                         beginAdjust(adjustZone)
                     }
@@ -561,15 +647,18 @@ class VideoCell(context: Context) : FrameLayout(context) {
         p.setPlaybackParameters(PlaybackParameters(savedSpeed))
     }
 
-    /** 拖动时浮出时间气泡，松手立刻收起 */
+    /** 拖动时浮出时间气泡，松手立刻收起；拖动期间把左下那行小字让开 */
     private fun updateTimeBubble(fraction: Float, dragging: Boolean) {
         if (!dragging) {
             timeBubble.visibility = GONE
+            label.alpha = 1f
             return
         }
+        // 气泡和左下角的「目录名 3/42」「解码失败」会叠在一起，拖的时候先淡出
         val p = player ?: return
         val duration = p.duration
         if (duration <= 0L) return
+        label.alpha = 0.15f
         timeBubble.text = "${clock((duration * fraction).toLong())} / ${clock(duration)}"
         timeBubble.visibility = VISIBLE
 

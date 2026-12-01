@@ -41,22 +41,50 @@ sealed class FeedItem {
     }
 
     /**
-     * 范围格：这一格自带一份片子清单和自己的游标，在自己的范围里循环，
-     * 和主列表完全隔离。双列/宫格里用，一列一个目录就是它。
+     * 置顶格 / 范围格：这一格自带一份片子清单和自己的游标，在自己的范围里走，
+     * 和主列表完全隔离。走法三选一（见 MODE_SINGLE / MODE_ORDER / MODE_RANDOM）。
      */
     class Range(
         val name: String,
         val uris: List<Uri>,
-        val shuffle: Boolean
+        /** 见 MODE_SINGLE（只循环一条）/ MODE_ORDER（列表顺序）/ MODE_RANDOM（列表随机） */
+        val mode: Int = MODE_ORDER
     ) : FeedItem() {
         override val key: String get() = "range:" + uris.joinToString("|") { it.toString() }
 
         override val displayName: String get() = "$name（${uris.size} 条）"
 
-        override fun equals(other: Any?): Boolean =
-            other is Range && other.shuffle == shuffle && other.uris == uris
+        /** 老代码还按这个判断随机 */
+        val shuffle: Boolean get() = mode == MODE_RANDOM
 
-        override fun hashCode(): Int = 31 * uris.hashCode() + shuffle.hashCode()
+        override fun equals(other: Any?): Boolean =
+            other is Range && other.mode == mode && other.uris == uris
+
+        override fun hashCode(): Int = 31 * uris.hashCode() + mode
+
+        companion object {
+            /** 只循环这一条（默认）：清单里加了别的也不动 */
+            const val MODE_SINGLE = 0
+
+            /** 列表里按顺序循环 */
+            const val MODE_ORDER = 1
+
+            /** 列表里随机挑 */
+            const val MODE_RANDOM = 2
+
+            fun modeLabel(mode: Int): String = when (mode) {
+                MODE_SINGLE -> "单条循环"
+                MODE_RANDOM -> "列表随机"
+                else -> "列表顺序"
+            }
+
+            /** 点一下往后切：单条 → 顺序 → 随机 → 单条 */
+            fun nextMode(mode: Int): Int = when (mode) {
+                MODE_SINGLE -> MODE_ORDER
+                MODE_ORDER -> MODE_RANDOM
+                else -> MODE_SINGLE
+            }
+        }
     }
 
     companion object {

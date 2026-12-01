@@ -90,25 +90,6 @@
             android:textSize="11sp" />
     </LinearLayout>
 
-    <!-- 左上角播放列表，缩略图墙 -->
-    <TextView
-        android:id="@+id/btnList"
-        android:layout_width="wrap_content"
-        android:layout_height="40dp"
-        android:layout_gravity="top|start"
-        android:layout_marginStart="12dp"
-        android:layout_marginTop="12dp"
-        android:background="@drawable/bg_circle"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center"
-        android:minWidth="56dp"
-        android:paddingLeft="10dp"
-        android:paddingRight="10dp"
-        android:text="列表"
-        android:textColor="#E6FFFFFF"
-        android:textSize="12sp" />
-
     <!-- 右上角筛选，按文件名找片 -->
     <ImageButton
         android:id="@+id/btnSearch"
@@ -137,6 +118,12 @@
         android:paddingTop="4dp"
         android:paddingRight="8dp"
         android:paddingBottom="4dp">
+
+        <!-- 播放列表挪到底栏最左，避免压住左上角每格的「⋯」 -->
+        <TextView
+            android:id="@+id/tabList"
+            style="@style/BottomTab"
+            android:text="列表" />
 
         <TextView
             android:id="@+id/tabFolder"
