@@ -39,9 +39,9 @@ class PageView(context: Context) : FrameLayout(context) {
         row1.addView(cells[2], cellParams())
         row1.addView(cells[3], cellParams())
 
-        column.addView(row0, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        column.addView(row1, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        addView(column, LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        column.addView(row0, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        column.addView(row1, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        addView(column, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         cells.forEachIndexed { index, cell ->
             cell.setOnClickListener { onCellClick?.invoke(index) }
@@ -67,7 +67,7 @@ class PageView(context: Context) : FrameLayout(context) {
     }
 
     private fun cellParams(): LinearLayout.LayoutParams =
-        LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply {
+        LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
             setMargins(dp(1), dp(1), dp(1), dp(1))
         }
 
