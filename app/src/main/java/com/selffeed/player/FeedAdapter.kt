@@ -1,17 +1,16 @@
 package com.selffeed.player
 
 import android.content.Context
-import android.net.Uri
-import androidx.recyclerview.widget.RecyclerView
 import android.view.ViewGroup
+import androidx.recyclerview.widget.RecyclerView
 
 /**
- * 一页 = perPage 个视频。
+ * 一页 = perPage 个条目（视频或图片组）。
  * perPage：竖屏单列 1、竖屏宫格 4、横屏分屏 2。
  */
 class FeedAdapter(
     private val context: Context,
-    private val onPageBound: (Int, PageView, List<Uri>) -> Unit
+    private val onPageBound: (Int, PageView, List<FeedItem>) -> Unit
 ) : RecyclerView.Adapter<FeedAdapter.PageHolder>() {
 
     var perPage: Int = 1
@@ -19,20 +18,23 @@ class FeedAdapter(
             field = value.coerceIn(1, PageView.MAX_CELLS)
         }
 
-    private var items: List<Uri> = emptyList()
+    private var items: List<FeedItem> = emptyList()
 
-    fun submit(list: List<Uri>) {
+    fun submit(list: List<FeedItem>) {
         items = list
         notifyDataSetChanged()
     }
 
-    fun urisFor(position: Int): List<Uri> {
+    fun itemsFor(position: Int): List<FeedItem> {
         if (items.isEmpty() || position < 0 || position >= itemCount) return emptyList()
         val from = position * perPage
         val to = minOf(from + perPage, items.size)
         if (from >= to) return emptyList()
         return items.subList(from, to).toList()
     }
+
+    /** 给列表页用的完整清单 */
+    fun allItems(): List<FeedItem> = items
 
     override fun getItemCount(): Int {
         if (items.isEmpty()) return 0
@@ -49,14 +51,19 @@ class FeedAdapter(
     }
 
     override fun onBindViewHolder(holder: PageHolder, position: Int) {
-        val uris = urisFor(position)
-        holder.page.setPaneCount(if (uris.isEmpty()) 1 else minOf(perPage, uris.size))
-        holder.page.onCellClick = null
-        onPageBound(position, holder.page, uris)
+        val pageItems = itemsFor(position)
+        holder.page.setPaneCount(if (pageItems.isEmpty()) 1 else minOf(perPage, pageItems.size))
+        holder.page.onCellTap = null
+        holder.page.onCellDoubleTap = null
+        holder.page.onCellMenu = null
+        onPageBound(position, holder.page, pageItems)
     }
 
     override fun onViewRecycled(holder: PageHolder) {
-        holder.page.cells.forEach { it.player = null }
+        holder.page.cells.forEach {
+            it.player = null
+            it.clearAlbum()
+        }
         super.onViewRecycled(holder)
     }
 

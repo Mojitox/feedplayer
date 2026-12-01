@@ -23,7 +23,9 @@ class PageView(context: Context) : FrameLayout(context) {
     private val row0 = LinearLayout(context)
     private val row1 = LinearLayout(context)
 
-    var onCellClick: ((Int) -> Unit)? = null
+    var onCellTap: ((Int) -> Unit)? = null
+    var onCellDoubleTap: ((Int) -> Unit)? = null
+    var onCellMenu: ((Int) -> Unit)? = null
 
     var paneCount: Int = 0
         private set
@@ -44,10 +46,32 @@ class PageView(context: Context) : FrameLayout(context) {
         addView(column, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         cells.forEachIndexed { index, cell ->
-            cell.setOnClickListener { onCellClick?.invoke(index) }
+            cell.onTap = { onCellTap?.invoke(index) }
+            cell.onDoubleTap = { onCellDoubleTap?.invoke(index) }
+            cell.onMenuClick = { onCellMenu?.invoke(index) }
         }
 
         setPaneCount(1)
+    }
+
+    /**
+     * 按当前格数和用户设置决定每格是铺满还是留黑：
+     *  - 自动：1 格时完整显示（横视频不被放大裁切，最清晰），2/4 格时铺满
+     *  - 一直铺满 / 一直完整：用户手动指定的优先
+     */
+    fun applyFillMode() {
+        val fill = when (Settings.frameMode) {
+            Settings.FRAME_FILL -> true
+            Settings.FRAME_FIT -> false
+            else -> paneCount > 1
+        }
+        cells.forEach { it.setFillMode(fill) }
+    }
+
+    /** 锐化只在单列开：四路各走一遍 GL 会让中端机直接掉帧发热 */
+    fun applySharpenMode() {
+        val on = Settings.sharpen && paneCount == 1
+        cells.forEach { it.setSharpenMode(on) }
     }
 
     /** count 只能是 1 / 2 / 4 */
@@ -64,6 +88,9 @@ class PageView(context: Context) : FrameLayout(context) {
         cells.forEachIndexed { index, cell ->
             cell.visibility = if (index < safe) VISIBLE else GONE
         }
+        // 格数一变，「自动」模式的铺满/完整结论也可能变
+        applyFillMode()
+        applySharpenMode()
     }
 
     private fun cellParams(): LinearLayout.LayoutParams =

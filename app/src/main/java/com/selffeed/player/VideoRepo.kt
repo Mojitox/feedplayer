@@ -26,6 +26,15 @@ object VideoRepo {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .getString(KEY_TREE_URI, null)
             ?.let { runCatching { Uri.parse(it) }.getOrNull() }
+    /** 直接子目录，按名字自然排序。用来让用户先挑一层再扫，别几百个片子混在一起 */
+    fun subDirectories(context: Context, treeUri: Uri): List<Pair<String, Uri>> {
+        val root = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
+        val children = runCatching { root.listFiles() }.getOrDefault(emptyArray())
+        return children
+            .filter { it.isDirectory }
+            .map { (it.name ?: "未命名") to it.uri }
+            .sortedWith { a, b -> naturalCompare(a.first, b.first) }
+    }
 
     /** 递归遍历文件夹，按文件名自然排序（1、2、10 而不是 1、10、2）。耗时操作，放 IO 线程。 */
     fun listFromTree(context: Context, treeUri: Uri): List<Uri> {
@@ -62,6 +71,57 @@ object VideoRepo {
             }
         }
         return result
+    }
+
+    /** 读系统媒体库里的图片，按加入时间倒序，供「批量导入图片」用 */
+    fun listImagesFromMediaStore(context: Context, limit: Int = 800): List<Uri> {
+        val result = ArrayList<Uri>()
+        context.contentResolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.Images.Media._ID),
+            null,
+            null,
+            MediaStore.Images.Media.DATE_ADDED + " DESC"
+        )?.use { cursor ->
+            val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+            while (cursor.moveToNext() && result.size < limit) {
+                val id = cursor.getLong(idColumn)
+                result.add(
+                    ContentUris.withAppendedId(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        id
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    /** 扫一个目录（含子目录）里的所有图片，按文件名自然排序 */
+    fun listImagesFromTree(context: Context, treeUri: Uri, limit: Int = 500): List<Uri> {
+        val root = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
+        val found = ArrayList<Pair<String, Uri>>()
+        walkImages(root, found, 0, limit)
+        found.sortWith { a, b -> naturalCompare(a.first, b.first) }
+        return found.map { it.second }
+    }
+
+    private fun walkImages(
+        dir: DocumentFile,
+        out: MutableList<Pair<String, Uri>>,
+        depth: Int,
+        limit: Int
+    ) {
+        if (depth > 6 || out.size >= limit) return
+        val children = runCatching { dir.listFiles() }.getOrDefault(emptyArray())
+        for (file in children) {
+            if (out.size >= limit) return
+            if (file.isDirectory) {
+                walkImages(file, out, depth + 1, limit)
+            } else if (file.type?.startsWith("image/") == true) {
+                out.add((file.name ?: "") to file.uri)
+            }
+        }
     }
 
     private fun walk(dir: DocumentFile, out: MutableList<Pair<String, Uri>>, depth: Int) {
