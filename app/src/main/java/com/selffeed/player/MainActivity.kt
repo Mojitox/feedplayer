@@ -671,8 +671,12 @@ class MainActivity : ComponentActivity() {
      */
     private fun restartCell(cell: Int) {
         val item = pool.itemAt(cell) ?: return
+        // 图片格没有素材也没在「播」：只把计时器推回起点。
+        // 这里必须 return —— 否则下面会去 play() 那路播放器，把它上一支视频的
+        // 声音在没画面的情况下重新放出来。
         if (item is FeedItem.Photo) {
             cellAt(cell)?.restartPhotoFrame()
+            return
         }
         val player = pool.playerAt(cell) ?: return
         runCatching {
