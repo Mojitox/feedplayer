@@ -31,7 +31,7 @@ class PageView(context: Context) : FrameLayout(context) {
     var onCellFav: ((Int) -> Unit)? = null
     var onCellMode: ((Int) -> Unit)? = null
 
-    /** 多格时每格自己的 ☰ 列表按钮（置顶格才显示） */
+    /** 多格时每格自己的 ☰ 列表按钮（图片才显示） */
     var onCellList: ((Int) -> Unit)? = null
 
     var paneCount: Int = 0
@@ -99,8 +99,10 @@ class PageView(context: Context) : FrameLayout(context) {
             cell.visibility = if (index < safe) VISIBLE else GONE
             // 只有单列才保留贴边调亮度/音量：多格时格子小，边带占半格，翻页必误触
             cell.edgeAdjust = safe == 1
-            // 多格时每格右上角露出 ♥ 和播法
-            cell.setCellActionsVisible(safe > 1)
+            // 单列 / 双列 / 宫格都露出右上角那一列（☰ / ♥ / 音 / 播法）
+            cell.setCellActionsVisible(true)
+            // 单列时 ♥ 和播法归右侧竖排，格内只留 ☰ 和 音/静，避免同一动作两个入口
+            cell.setCompactActions(safe == 1)
         }
         // 格数一变，「自动」模式的铺满/完整结论也可能变
         applyFillMode()
@@ -118,3 +120,4 @@ class PageView(context: Context) : FrameLayout(context) {
         const val MAX_CELLS = 4
     }
 }
+

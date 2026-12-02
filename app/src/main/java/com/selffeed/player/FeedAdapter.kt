@@ -5,7 +5,7 @@ import android.view.ViewGroup
 import androidx.recyclerview.widget.RecyclerView
 
 /**
- * 一页 = perPage 个条目（视频或图片组）。
+ * 一页 = perPage 个条目（视频或单张图片）。
  * perPage：竖屏单列 1、竖屏宫格 4、横屏分屏 2。
  */
 class FeedAdapter(
@@ -25,6 +25,14 @@ class FeedAdapter(
         notifyDataSetChanged()
     }
 
+    /** 往末尾追加一屏（四宫格的「上滑换一屏」用），不重刷已有的页 */
+    fun append(more: List<FeedItem>) {
+        if (more.isEmpty()) return
+        val from = items.size
+        items = items + more
+        notifyItemRangeInserted(from, more.size)
+    }
+
     fun itemsFor(position: Int): List<FeedItem> {
         if (items.isEmpty() || position < 0 || position >= itemCount) return emptyList()
         val from = position * perPage
@@ -40,6 +48,18 @@ class FeedAdapter(
     fun replaceQuietly(oldKey: String, item: FeedItem) {
         val index = items.indexOfFirst { it.key == oldKey }
         if (index < 0) return
+        val copy = items.toMutableList()
+        copy[index] = item
+        items = copy
+    }
+
+    /**
+     * 按绝对下标换一条，同样不 notify。
+     * 四宫格里某一格自己换了片，就把那一屏对应位置的数据一起改掉，
+     * 下滑回到这一屏时挂上去的就是格内最后换到的那条，而不是这一屏刚铺时的旧内容。
+     */
+    fun replaceAt(index: Int, item: FeedItem) {
+        if (index < 0 || index >= items.size) return
         val copy = items.toMutableList()
         copy[index] = item
         items = copy
@@ -74,7 +94,7 @@ class FeedAdapter(
     override fun onViewRecycled(holder: PageHolder) {
         holder.page.cells.forEach {
             it.player = null
-            it.clearAlbum()
+            it.clearPhoto()
         }
         super.onViewRecycled(holder)
     }

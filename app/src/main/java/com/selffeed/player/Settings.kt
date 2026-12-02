@@ -33,8 +33,8 @@ object Settings {
     var pip: Boolean = false
         private set
 
-    /** 画面填充方式：自动（单格完整、多格铺满）/ 一直铺满 / 一直完整 */
-    var frameMode: Int = FRAME_AUTO
+    /** 画面填充方式：一直完整（默认）/ 一直铺满 / 自动（单格完整、多格铺满） */
+    var frameMode: Int = FRAME_FIT
         private set
 
     /** GL 锐化，默认关；只有单列会真正生效 */
@@ -57,7 +57,7 @@ object Settings {
         autoNext = prefs(context).getBoolean(KEY_AUTO_NEXT, false)
         rotationLocked = prefs(context).getBoolean(KEY_LOCK_ROTATION, false)
         pip = prefs(context).getBoolean(KEY_PIP, false)
-        frameMode = prefs(context).getInt(KEY_FRAME, FRAME_AUTO)
+        frameMode = prefs(context).getInt(KEY_FRAME, FRAME_FIT)
         sharpen = prefs(context).getBoolean(KEY_SHARPEN, false)
         val speed = prefs(context).getFloat(KEY_SPEED, 1f)
         defaultSpeed = if (speed <= 0f) 1f else speed
@@ -110,15 +110,19 @@ object Settings {
 
     private fun splitKey(cell: Int) = "split_mode_$cell"
 
-    /** 0 单循环 / 1 顺序 / 2 随机，两列各记各的 */
+    /**
+     * 0 单循环 / 1 顺序 / 2 随机，每一格各记各的。
+     * 默认「顺序」：这样双列、四宫格里每一格都会顺着自己那一列往下走，
+     * 池子里的内容一定轮得到；想要某一格钉住不动，自己点成「单循」。
+     */
     fun splitMode(context: Context, cell: Int): Int =
-        prefs(context).getInt(splitKey(cell), PlayerPool.MODE_LOOP)
+        prefs(context).getInt(splitKey(cell), PlayerPool.MODE_ORDER)
 
     fun setSplitMode(context: Context, cell: Int, mode: Int) {
         prefs(context).edit().putInt(splitKey(cell), mode).apply()
     }
 
-    // ---------- 图片组 ----------
+    // ---------- 图片 ----------
 
     /** 新加一组图片时，每张默认停多久 */
     var imageIntervalMs: Long = 4000L
@@ -129,3 +133,4 @@ object Settings {
         prefs(context).edit().putLong(KEY_IMAGE_INTERVAL, imageIntervalMs).apply()
     }
 }
+

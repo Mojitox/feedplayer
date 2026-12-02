@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 四块像素格：块间只留 1 像素缝（2/108 视口），左上白带播放箭头、右下品牌粉 -->
+    <path android:fillColor="#FFFFFFFF" android:pathData="M23,23h30v30h-30z" />
+    <path android:fillColor="#FF8A8A93" android:pathData="M55,23h30v30h-30z" />
+    <path android:fillColor="#FF8A8A93" android:pathData="M23,55h30v30h-30z" />
+    <path android:fillColor="#FFFF5C7A" android:pathData="M55,55h30v30h-30z" />
+    <!-- 阶梯三角：三大块像素，指向右侧，含 2 单位缝一起居中 -->
+    <path android:fillColor="#FF0B0B0D" android:pathData="M30,26h8v8h8v8h-8v8h-8z" />
+</vector>
+

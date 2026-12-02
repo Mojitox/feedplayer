@@ -21,7 +21,7 @@
         android:textColor="#CCFFFFFF"
         android:textSize="14sp" />
 
-    <!-- 右侧竖排操作区，抖音式 -->
+    <!-- 右侧竖排操作区，抖音式：只有单列才露出（双列/四宫格整排隐藏，各格有自己的 ♥ 和播法） -->
     <LinearLayout
         android:id="@+id/sideBar"
         android:layout_width="wrap_content"
@@ -31,10 +31,24 @@
         android:gravity="center_horizontal"
         android:orientation="vertical">
 
+        <!-- 播法放在原来 ♥ 的位置：这颗只管单列「播完怎么走」 -->
+        <TextView
+            android:id="@+id/btnAutoNext"
+            android:layout_width="46dp"
+            android:layout_height="46dp"
+            android:background="@drawable/bg_circle"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="单循"
+            android:textColor="#80FFFFFF"
+            android:textSize="11sp" />
+
         <ImageButton
             android:id="@+id/btnFav"
             android:layout_width="46dp"
             android:layout_height="46dp"
+            android:layout_marginTop="14dp"
             android:background="@drawable/bg_circle"
             android:contentDescription="收藏"
             android:padding="11dp"
@@ -49,111 +63,114 @@
             android:text="0"
             android:textColor="#FFFFFFFF"
             android:textSize="11sp" />
-
-        <TextView
-            android:id="@+id/btnAutoNext"
-            android:layout_width="46dp"
-            android:layout_height="46dp"
-            android:layout_marginTop="14dp"
-            android:background="@drawable/bg_circle"
-            android:clickable="true"
-            android:focusable="true"
-            android:gravity="center"
-            android:text="单循"
-            android:textColor="#80FFFFFF"
-            android:textSize="11sp" />
-
-        <TextView
-            android:id="@+id/btnLock"
-            android:layout_width="46dp"
-            android:layout_height="46dp"
-            android:layout_marginTop="10dp"
-            android:background="@drawable/bg_circle"
-            android:clickable="true"
-            android:focusable="true"
-            android:gravity="center"
-            android:text="自由"
-            android:textColor="#80FFFFFF"
-            android:textSize="11sp" />
-
-        <TextView
-            android:id="@+id/btnPip"
-            android:layout_width="46dp"
-            android:layout_height="46dp"
-            android:layout_marginTop="10dp"
-            android:background="@drawable/bg_circle"
-            android:clickable="true"
-            android:focusable="true"
-            android:gravity="center"
-            android:text="小窗"
-            android:textColor="#80FFFFFF"
-            android:textSize="11sp" />
     </LinearLayout>
 
-    <!-- 右上角筛选，按文件名找片 -->
-    <ImageButton
-        android:id="@+id/btnSearch"
-        android:layout_width="40dp"
-        android:layout_height="40dp"
-        android:layout_gravity="top|end"
-        android:layout_marginTop="12dp"
-        android:layout_marginEnd="12dp"
-        android:background="@drawable/bg_circle"
-        android:contentDescription="按文件名筛选"
-        android:padding="10dp"
-        android:scaleType="fitCenter"
-        android:src="@drawable/ic_search" />
-
-    <!-- 底部胶囊栏 -->
+    <!-- 底部胶囊栏：抽屉式，默认收起，点下面那个小箭头展开/收起 -->
     <LinearLayout
         android:id="@+id/bottomBar"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|center_horizontal"
-        android:layout_marginBottom="18dp"
+        android:layout_marginBottom="54dp"
         android:background="@drawable/bg_bottom_bar"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingLeft="8dp"
-        android:paddingTop="4dp"
-        android:paddingRight="8dp"
-        android:paddingBottom="4dp">
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:paddingLeft="6dp"
+        android:paddingTop="3dp"
+        android:paddingRight="6dp"
+        android:paddingBottom="3dp"
+        android:visibility="gone">
 
-        <!-- 播放列表挪到底栏最左，避免压住左上角每格的「⋯」 -->
-        <TextView
-            android:id="@+id/tabList"
-            style="@style/BottomTab"
-            android:text="列表" />
+        <!-- 第一排：来源 -->
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-        <TextView
-            android:id="@+id/tabFolder"
-            style="@style/BottomTab"
-            android:text="目录" />
+            <TextView
+                android:id="@+id/tabList"
+                style="@style/BottomTab"
+                android:text="列表" />
 
-        <TextView
-            android:id="@+id/tabLibrary"
-            style="@style/BottomTab"
-            android:text="相册" />
+            <TextView
+                android:id="@+id/tabFolder"
+                style="@style/BottomTab"
+                android:text="目录" />
 
-        <TextView
-            android:id="@+id/tabRecent"
-            style="@style/BottomTab"
-            android:text="最近" />
+            <TextView
+                android:id="@+id/tabFav"
+                style="@style/BottomTab"
+                android:text="收藏" />
 
-        <TextView
-            android:id="@+id/tabFav"
-            style="@style/BottomTab"
-            android:text="收藏" />
+            <TextView
+                android:id="@+id/tabVault"
+                style="@style/BottomTab"
+                android:text="保险箱" />
+        </LinearLayout>
 
-        <TextView
-            android:id="@+id/tabGrid"
-            style="@style/BottomTab"
-            android:text="宫格" />
+        <!-- 第二排：池 / 视图 / 开关 -->
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
 
-        <TextView
-            android:id="@+id/tabLink"
-            style="@style/BottomTab"
-            android:text="直链" />
+            <TextView
+                android:id="@+id/tabPool"
+                style="@style/BottomTab"
+                android:text="池" />
+
+            <TextView
+                android:id="@+id/tabGrid"
+                style="@style/BottomTab"
+                android:text="宫格" />
+
+            <!-- 方向锁 / 小窗从右侧竖排挪到这 -->
+            <TextView
+                android:id="@+id/btnLock"
+                style="@style/BottomTab"
+                android:text="自由" />
+
+            <TextView
+                android:id="@+id/btnPip"
+                style="@style/BottomTab"
+                android:text="小窗" />
+        </LinearLayout>
     </LinearLayout>
 
+    <!-- 抽屉把手：点一下展开底栏，再点收起 -->
+    <TextView
+        android:id="@+id/btnDrawer"
+        android:layout_width="46dp"
+        android:layout_height="26dp"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginBottom="14dp"
+        android:background="@drawable/bg_bottom_bar"
+        android:clickable="true"
+        android:focusable="true"
+        android:gravity="center"
+        android:text="▲"
+        android:textColor="#CCFFFFFF"
+        android:textSize="13sp" />
+
+    <!-- 开场：黑底 logo 淡入，约 1 秒后自动淡出，只在冷启动出现一次 -->
+    <FrameLayout
+        android:id="@+id/splash"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@android:color/black"
+        android:clickable="true"
+        android:focusable="true">
+
+        <ImageView
+            android:id="@+id/splashLogo"
+            android:layout_width="132dp"
+            android:layout_height="132dp"
+            android:layout_gravity="center"
+            android:contentDescription="@string/app_name"
+            android:src="@drawable/ic_launcher_foreground" />
+    </FrameLayout>
+
 </FrameLayout>
+

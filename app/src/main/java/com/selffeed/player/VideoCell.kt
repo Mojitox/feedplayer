@@ -42,15 +42,28 @@ class VideoCell(context: Context) : FrameLayout(context) {
     private val menuButton = TextView(context)
     private val adjustHud = AdjustHud(context)
 
+    /** 多格时每格自己的「上一条」：格内顺序/随机走后想看回上一个 */
+    private val prevButton = TextView(context)
+
+    /** 「下一条」：和 ↩ 一对 */
+    private val nextButton = TextView(context)
+
+    /** 临时内容生效时才出现：一键回到原来的内容 */
+    private val backButton = TextView(context)
+
     /** 多格时每格自己的小操作条：☰ 这一格的列表 + ♥ 收藏 + 播法（单循/连播/随机） */
     private val cellBar = LinearLayout(context)
     private val listButton = TextView(context)
     private val heartButton = TextView(context)
+    private val soundButton = TextView(context)
     private val modeButton = TextView(context)
 
     var onFavClick: (() -> Unit)? = null
     var onModeClick: (() -> Unit)? = null
     var onListClick: (() -> Unit)? = null
+    var onPrevClick: (() -> Unit)? = null
+    var onNextClick: (() -> Unit)? = null
+    var onBackClick: (() -> Unit)? = null
 
     private var aspect = 0f
     private var longPressed = false
@@ -82,12 +95,14 @@ class VideoCell(context: Context) : FrameLayout(context) {
     private var adjustMaxVolume = 15
     private var adjustStartBrightness = 0.5f
 
-    // 图片组：ImageView + 自己走的计时器，不占播放器
-    private var album: FeedItem.Album? = null
-    private var albumIndex = 0
-    private var albumPaused = false
-    private var albumWantResume = false
-    private var albumFrameStart = 0L
+    // 图片：ImageView + 自己的计时器，不占播放器
+    private var photo: FeedItem.Photo? = null
+    private var photoPaused = false
+    private var photoWantResume = false
+    private var photoFrameStart = 0L
+
+    /** 这张图停留结束（不是循环）时通知外面：该换下一条了 */
+    var onPhotoFinished: (() -> Unit)? = null
 
     // 拖动预览缩略图
     private var thumbFetcher: ThumbFetcher? = null
@@ -99,6 +114,7 @@ class VideoCell(context: Context) : FrameLayout(context) {
     var onMenuClick: (() -> Unit)? = null
 
     private val longPressRunnable = Runnable {
+        // 长按 = 按住 2 倍速（松手回到原速）。图片格没有播放器，长按不做事。
         val p = player ?: return@Runnable
         longPressed = true
         savedSpeed = p.playbackParameters.speed
@@ -151,7 +167,7 @@ class VideoCell(context: Context) : FrameLayout(context) {
         set(value) {
             if (field === value) return
             // 换成播视频了，图片通路让位
-            if (value != null) clearAlbum()
+            if (value != null) clearPhoto()
             field?.let { old ->
                 old.removeListener(videoListener)
                 old.clearVideoSurface()
@@ -234,7 +250,7 @@ class VideoCell(context: Context) : FrameLayout(context) {
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         )
 
-        // 图片通路：默认藏着，播图片组时顶上来替掉 Surface
+        // 图片通路：默认藏着，播图片时顶上来替掉 Surface
         imageView.scaleType = ImageView.ScaleType.FIT_CENTER
         imageView.setBackgroundColor(0xFF0A0A0A.toInt())
         imageView.visibility = GONE
@@ -303,12 +319,54 @@ class VideoCell(context: Context) : FrameLayout(context) {
         menuParams.setMargins(dp(8), dp(8), 0, 0)
         addView(menuButton, menuParams)
 
-        // 多格时每格自己的操作条（右上角）：♥ 收藏 + 播法，只在双列/宫格显示
-        cellBar.orientation = LinearLayout.HORIZONTAL
-        cellBar.gravity = Gravity.CENTER_VERTICAL
+        // 「上一条」：多格里格内按顺序/随机走过之后，点它退回这一格上一个内容
+        prevButton.text = "↩"
+        prevButton.textSize = 14f
+        prevButton.setTextColor(0xE6FFFFFF.toInt())
+        prevButton.gravity = Gravity.CENTER
+        prevButton.background = resources.getDrawable(R.drawable.bg_circle, null)
+        prevButton.isClickable = true
+        prevButton.alpha = 0.75f
+        prevButton.visibility = GONE
+        prevButton.setOnClickListener { onPrevClick?.invoke() }
+        val prevParams = LayoutParams(dp(30), dp(30), Gravity.TOP or Gravity.START)
+        prevParams.setMargins(dp(9), dp(44), 0, 0)
+        addView(prevButton, prevParams)
+
+        // 「下一条」：和 ↩ 并排；退回来看完了再往前，或者直接按播法往下一条
+        nextButton.text = "↪"
+        nextButton.textSize = 14f
+        nextButton.setTextColor(0xE6FFFFFF.toInt())
+        nextButton.gravity = Gravity.CENTER
+        nextButton.background = resources.getDrawable(R.drawable.bg_circle, null)
+        nextButton.isClickable = true
+        nextButton.alpha = 0.75f
+        nextButton.visibility = GONE
+        nextButton.setOnClickListener { onNextClick?.invoke() }
+        val nextParams = LayoutParams(dp(30), dp(30), Gravity.TOP or Gravity.START)
+        nextParams.setMargins(dp(45), dp(44), 0, 0)
+        addView(nextButton, nextParams)
+
+        // 「原」：这一格被临时内容顶掉时，一键回到原来的那条
+        backButton.text = "原"
+        backButton.textSize = 11f
+        backButton.setTextColor(0xFFFFD25E.toInt())
+        backButton.gravity = Gravity.CENTER
+        backButton.background = resources.getDrawable(R.drawable.bg_circle, null)
+        backButton.isClickable = true
+        backButton.alpha = 0.9f
+        backButton.visibility = GONE
+        backButton.setOnClickListener { onBackClick?.invoke() }
+        val backParams = LayoutParams(dp(30), dp(30), Gravity.TOP or Gravity.START)
+        backParams.setMargins(dp(81), dp(44), 0, 0)
+        addView(backButton, backParams)
+
+        // 多格时每格自己的操作条（右上角，竖着一列）：☰ / ♥ / 音 / 播法
+        cellBar.orientation = LinearLayout.VERTICAL
+        cellBar.gravity = Gravity.END or Gravity.TOP
         cellBar.visibility = GONE
 
-        // 置顶格 / 范围格 / 图片组才有这个按钮：打开这一格自己的列表，加删都在这
+        // 图片才有这个按钮：打开这一格自己的列表，加删都在这
         listButton.text = "☰"
         listButton.textSize = 13f
         listButton.setTextColor(0xE6FFFFFF.toInt())
@@ -326,7 +384,22 @@ class VideoCell(context: Context) : FrameLayout(context) {
         heartButton.background = resources.getDrawable(R.drawable.bg_circle, null)
         heartButton.isClickable = true
         heartButton.setOnClickListener { onFavClick?.invoke() }
-        cellBar.addView(heartButton, LinearLayout.LayoutParams(dp(30), dp(30)))
+        val heartParams = LinearLayout.LayoutParams(dp(30), dp(30))
+        heartParams.setMargins(0, dp(6), 0, 0)
+        cellBar.addView(heartButton, heartParams)
+
+        // ♥ 下面这一颗：这一格的声音开关（多格默认静音，点这里开）
+        soundButton.text = "静"
+        soundButton.textSize = 11f
+        soundButton.setTextColor(0xB3FFFFFF.toInt())
+        soundButton.gravity = Gravity.CENTER
+        soundButton.background = resources.getDrawable(R.drawable.bg_circle, null)
+        soundButton.isClickable = true
+        soundButton.setOnClickListener { onSoundClick?.invoke() }
+        val soundParams = LinearLayout.LayoutParams(dp(30), dp(30))
+        soundParams.setMargins(0, dp(6), 0, 0)
+        cellBar.addView(soundButton, soundParams)
+
 
         modeButton.textSize = 10f
         modeButton.setTextColor(0xE6FFFFFF.toInt())
@@ -339,7 +412,7 @@ class VideoCell(context: Context) : FrameLayout(context) {
             LinearLayout.LayoutParams.WRAP_CONTENT,
             dp(30)
         )
-        modeParams.setMargins(dp(6), 0, 0, 0)
+        modeParams.setMargins(0, dp(6), 0, 0)
         cellBar.addView(modeButton, modeParams)
 
         val barParams = LayoutParams(
@@ -399,9 +472,43 @@ class VideoCell(context: Context) : FrameLayout(context) {
         cellBar.visibility = if (show) VISIBLE else GONE
     }
 
-    /** 这一格自带清单（置顶格 / 范围格 / 图片组）时露出 ☰ */
+    /**
+     * 单列时格内那一列只留 ☰ 和 音/静：
+     * ♥ 和播法由右侧竖排负责，否则同一动作两个入口，看着不知道该点哪个。
+     */
+    fun setCompactActions(compact: Boolean) {
+        heartButton.visibility = if (compact) GONE else VISIBLE
+        modeButton.visibility = if (compact) GONE else VISIBLE
+    }
+
+
+    /** 这一格的声音开关被点了 */
+    var onSoundClick: (() -> Unit)? = null
+
+    /** 声音开关状态：出声=「音」金色，静音=「静」灰白 */
+    fun setSoundOn(on: Boolean) {
+        soundButton.text = if (on) "音" else "静"
+        soundButton.setTextColor(if (on) 0xFFFFD25E.toInt() else 0xB3FFFFFF.toInt())
+    }
+
+    /** 这一格自带清单（图片）时露出 ☰ */
     fun setListVisible(show: Boolean) {
         listButton.visibility = if (show) VISIBLE else GONE
+    }
+
+    /** 这一格有可回退的历史才露出 ↩ */
+    fun setPrevVisible(show: Boolean) {
+        prevButton.visibility = if (show) VISIBLE else GONE
+    }
+
+    /** 这一格能往前走（有退回过的，或播法不是单循）才露出 ↪ */
+    fun setNextVisible(show: Boolean) {
+        nextButton.visibility = if (show) VISIBLE else GONE
+    }
+
+    /** 有临时内容才露出「原」（回到原来的那条） */
+    fun setBackVisible(show: Boolean) {
+        backButton.visibility = if (show) VISIBLE else GONE
     }
 
     fun setFavState(on: Boolean) {
@@ -713,36 +820,35 @@ class VideoCell(context: Context) : FrameLayout(context) {
     fun showLabel(text: String) {
         label.text = text
     }
-
-    // ---------- 图片组 ----------
+    // ---------- 单张图片 ----------
 
     /**
-     * 把这一格切成「图片轮播」。进来自动清掉视频通路，
-     * 每 intervalMs 换一张，到最后一张回到第一张，一直循环。
+     * 把这一格切成「一张图」。进来自动清掉视频通路，图放在 ImageView 上，
+     * 停留时长走全局 Settings.imageIntervalMs（和视频一样只负责「显示」这一件事）。
      */
-    fun showAlbum(item: FeedItem.Album) {
-        if (item.uris.isEmpty()) return
+    fun showPhoto(item: FeedItem.Photo) {
         player = null
-        album = item
-        albumIndex = 0
-        albumPaused = false
-        albumWantResume = false
+        photo = item
+        photoPaused = false
+        photoWantResume = false
         // Surface 故意留着不隐藏：SurfaceView 一隐藏系统就销毁它的 Surface，
         // 下次这格再播视频要等 surfaceCreated 才能出画，中间会黑一下。
         // 图片是画在窗口层、盖在 Surface 上面的，Surface 留着也看不到。
         imageView.visibility = VISIBLE
         progressLine.visibility = VISIBLE
         pauseIcon.visibility = GONE
-        showAlbumFrame()
-        removeCallbacks(albumTicker)
-        post(albumTicker)
+        label.text = ""
+        showPhotoFrame()
+        removeCallbacks(photoTicker)
+        post(photoTicker)
     }
 
-    fun clearAlbum() {
-        if (album == null && imageView.visibility == GONE) return
-        album = null
-        albumPaused = false
-        removeCallbacks(albumTicker)
+    fun clearPhoto() {
+        onPhotoFinished = null
+        if (photo == null && imageView.visibility == GONE) return
+        photo = null
+        photoPaused = false
+        removeCallbacks(photoTicker)
         imageView.animate().cancel()
         imageView.setImageDrawable(null)
         imageView.visibility = GONE
@@ -751,62 +857,66 @@ class VideoCell(context: Context) : FrameLayout(context) {
         progressLine.setProgress(0f)
     }
 
-    /** 单击图片格：停住 / 继续轮播 */
-    fun toggleAlbumPause() {
-        if (album == null) return
-        albumPaused = !albumPaused
-        pauseIcon.visibility = if (albumPaused) VISIBLE else GONE
-        if (!albumPaused) albumFrameStart = SystemClock.uptimeMillis()
+    /** 单击图片格：停住 / 继续计时 */
+    fun togglePhotoPause() {
+        if (photo == null) return
+        photoPaused = !photoPaused
+        pauseIcon.visibility = if (photoPaused) VISIBLE else GONE
+        if (!photoPaused) photoFrameStart = SystemClock.uptimeMillis()
     }
 
     /** 退到后台：停住，但记住原本在放 */
-    fun pauseAlbum() {
-        if (album == null) return
-        albumWantResume = !albumPaused
-        albumPaused = true
+    fun pausePhoto() {
+        if (photo == null) return
+        photoWantResume = !photoPaused
+        photoPaused = true
         pauseIcon.visibility = VISIBLE
     }
 
-    fun resumeAlbum() {
-        if (album == null || !albumWantResume) return
-        albumWantResume = false
-        albumPaused = false
+    fun resumePhoto() {
+        if (photo == null || !photoWantResume) return
+        photoWantResume = false
+        photoPaused = false
         pauseIcon.visibility = GONE
-        albumFrameStart = SystemClock.uptimeMillis()
+        photoFrameStart = SystemClock.uptimeMillis()
     }
 
-    private fun showAlbumFrame() {
-        val item = album ?: return
-        val uri = item.uris.getOrNull(albumIndex) ?: return
-        albumFrameStart = SystemClock.uptimeMillis()
+    /** 这一条重来一次（单条循环模式下用） */
+    fun restartPhotoFrame() {
+        if (photo == null) return
+        photoFrameStart = SystemClock.uptimeMillis()
         progressLine.setProgress(0f)
-        label.text = if (item.uris.size > 1) {
-            "${albumIndex + 1}/${item.uris.size}"
-        } else {
-            ""
-        }
+        removeCallbacks(photoTicker)
+        post(photoTicker)
+    }
+
+    private fun showPhotoFrame() {
+        val item = photo ?: return
+        photoFrameStart = SystemClock.uptimeMillis()
+        progressLine.setProgress(0f)
         val targetWidth = if (width > 0) width else resources.displayMetrics.widthPixels
-        ImageLoader.load(context, uri, targetWidth) { bitmap ->
+        ImageLoader.load(context, item.uri, targetWidth) { bitmap ->
             // 已经换片/换过了就别再塞旧图
-            if (album !== item) return@load
+            if (photo !== item) return@load
             imageView.alpha = 0f
             imageView.setImageBitmap(bitmap)
             imageView.animate().alpha(1f).setDuration(180L).start()
         }
     }
 
-    /** 100ms 一帧：推进度条，走满就换下一张 */
-    private val albumTicker = object : Runnable {
+    /** 100ms 一帧：推进计时进度条，走满就算这一条播完 */
+    private val photoTicker = object : Runnable {
         override fun run() {
-            val item = album ?: return
-            if (item.uris.isEmpty()) return
-            val span = item.intervalMs.coerceAtLeast(600L)
-            if (!albumPaused) {
-                val elapsed = SystemClock.uptimeMillis() - albumFrameStart
+            if (photo == null) return
+            val span = Settings.imageIntervalMs.coerceAtLeast(600L)
+            if (!photoPaused) {
+                val elapsed = SystemClock.uptimeMillis() - photoFrameStart
                 progressLine.setProgress((elapsed.toFloat() / span).coerceIn(0f, 1f))
                 if (elapsed >= span) {
-                    albumIndex = (albumIndex + 1) % item.uris.size
-                    showAlbumFrame()
+                    removeCallbacks(this)
+                    progressLine.setProgress(1f)
+                    onPhotoFinished?.invoke()
+                    return
                 }
             }
             postDelayed(this, 100L)
@@ -844,3 +954,7 @@ class VideoCell(context: Context) : FrameLayout(context) {
         private const val ADJUST_VOLUME = 2
     }
 }
+
+
+
+

@@ -33,12 +33,6 @@ class PlaylistOverlay(context: Context) : FrameLayout(context) {
     /** 直接关掉，没选 */
     var onDismiss: (() -> Unit)? = null
 
-    /** 点「＋图片」加一组图 */
-    var onAddImages: (() -> Unit)? = null
-
-    /** 点「＋范围」加一个绑定目录的范围格 */
-    var onAddRange: (() -> Unit)? = null
-
     private val rows = ArrayList<Row>()
     private val listAdapter = RowAdapter()
     private val titleView = TextView(context)
@@ -70,25 +64,7 @@ class PlaylistOverlay(context: Context) : FrameLayout(context) {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
 
-        val addImages = TextView(context).apply {
-            text = "＋图片"
-            setTextColor(0xCCFFFFFF.toInt())
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            setOnClickListener { onAddImages?.invoke() }
-        }
-        header.addView(addImages)
-
-        val addRange = TextView(context).apply {
-            text = "＋范围"
-            setTextColor(0xCCFFFFFF.toInt())
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            setOnClickListener { onAddRange?.invoke() }
-        }
-        header.addView(addRange)
+        // 「＋图片」「＋范围」都撤了：这一页只用来浏览/跳转，加内容统一走「池 → 加内容」
 
         val close = TextView(context).apply {
             text = "关闭"
@@ -241,8 +217,7 @@ class PlaylistOverlay(context: Context) : FrameLayout(context) {
                             cell.root.setOnClickListener { onPick?.invoke(globalIndex) }
                             when (item) {
                                 is FeedItem.Video -> bindVideoThumb(cell, item.uri)
-                                is FeedItem.Album -> bindAlbumThumb(cell, item)
-                                is FeedItem.Range -> bindRangeThumb(cell, item)
+                                is FeedItem.Photo -> bindPhotoThumb(cell, item)
                             }
                         }
                     }
@@ -323,19 +298,6 @@ class PlaylistOverlay(context: Context) : FrameLayout(context) {
     }
 
     // ---------- 缩略图 ----------
-
-    /** 置顶格 / 范围格：拿它清单里第一条当封面，右上角标条数和走法 */
-    private fun bindRangeThumb(cell: CellViews, item: FeedItem.Range) {
-        cell.badge.text = "置顶格"
-        val first = item.uris.firstOrNull()
-        val label = "${item.uris.size} 条 · ${FeedItem.Range.modeLabel(item.mode)}"
-        if (first == null) {
-            cell.time.text = label
-            return
-        }
-        bindVideoThumb(cell, first, label)
-    }
-
     private fun bindVideoThumb(cell: CellViews, uri: Uri, fixedLabel: String? = null) {
         val key = uri.toString()
         cell.image.tag = key
@@ -376,13 +338,11 @@ class PlaylistOverlay(context: Context) : FrameLayout(context) {
         }
     }
 
-    private fun bindAlbumThumb(cell: CellViews, item: FeedItem.Album) {
-        val first = item.uris.firstOrNull()
-        cell.time.text = "${item.uris.size} 张 · ${item.intervalMs / 1000}s"
-        if (first == null) return
-        cell.image.tag = first.toString()
-        ImageLoader.load(context, first, THUMB_WIDTH) { bitmap ->
-            if (cell.image.tag != first.toString()) return@load
+    private fun bindPhotoThumb(cell: CellViews, item: FeedItem.Photo) {
+        cell.time.text = "${Settings.imageIntervalMs / 1000}s"
+        cell.image.tag = item.uri.toString()
+        ImageLoader.load(context, item.uri, THUMB_WIDTH) { bitmap ->
+            if (cell.image.tag != item.uri.toString()) return@load
             cell.image.setImageBitmap(bitmap)
         }
     }

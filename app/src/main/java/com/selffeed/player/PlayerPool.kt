@@ -9,13 +9,13 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
-import kotlin.random.Random
+
 
 /**
  * 固定 4 个 ExoPlayer 实例循环复用，翻页只换素材和 Surface，不新建播放器。
  * 4 路也是手机硬解的安全上限，再往上会抛 CodecException。
  *
- * 图片组（FeedItem.Album）不占播放器：那一格改走 ImageView + 计时器，
+ * 图片（FeedItem.Photo）不占播放器：那一格改走 ImageView + 计时器，
  * 四格里放两张图反而比四路 1080p 轻松得多。
  *
  * 声音规则：
@@ -27,6 +27,9 @@ class PlayerPool(private val context: Context) {
 
     /** 某一路播完时回调，参数是格子下标 */
     var onEnded: ((Int) -> Unit)? = null
+
+    /** 某一路打不开时回调（格子下标 + 那条 uri），随机池靠它把坏文件剔掉 */
+    var onBroken: ((Int, Uri?) -> Unit)? = null
 
     private val players: List<ExoPlayer> = List(MAX_PLAYERS) { index ->
         ExoPlayer.Builder(context).build().apply {
@@ -55,6 +58,8 @@ class PlayerPool(private val context: Context) {
                     broken[index] = true
                     boundPage?.cells?.getOrNull(index)
                         ?.showLabel("这一格解码失败，点一下重试")
+                    // 交给外面判断：池子里的坏文件要剔掉，别一直随机到它
+                    onBroken?.invoke(index, cellPlaying[index])
                 }
             })
         }
@@ -77,12 +82,6 @@ class PlayerPool(private val context: Context) {
     /** 每一格实际在放的那条片子；图片格是 null */
     private val cellPlaying = arrayOfNulls<Uri>(MAX_PLAYERS)
 
-    /** 范围格自己的游标 */
-    private val rangeCursor = IntArray(MAX_PLAYERS)
-
-    /** 记住每个范围走到哪儿了，翻页回来接着走，不用每次从第一条开始 */
-    private val rangePositions = HashMap<String, Int>()
-
     /** 这一路是不是解码失败过（失败后播放器退到 IDLE，必须重新 prepare 才能再播） */
     private val broken = BooleanArray(MAX_PLAYERS)
 
@@ -97,7 +96,7 @@ class PlayerPool(private val context: Context) {
         // "field === value" 直接返回，Surface 不会重新挂上——表现就是滑走再滑回来黑屏。
         boundPage?.cells?.forEach {
             it.player = null
-            it.clearAlbum()
+            it.clearPhoto()
         }
 
         boundPage = page
@@ -110,6 +109,7 @@ class PlayerPool(private val context: Context) {
         // 只有格数变化时才重置默认值，同一模式里翻页保留用户的选择
         if (page.paneCount != lastPaneCount) {
             lastPaneCount = page.paneCount
+            // 三种布局都默认静音，每格自己点「音」才出声
             muted.fill(true)
         }
 
@@ -119,7 +119,7 @@ class PlayerPool(private val context: Context) {
                 player.clearVideoSurface()
                 player.pause()
                 cell?.player = null
-                cell?.clearAlbum()
+                cell?.clearPhoto()
                 cellItems[index] = null
                 return@forEachIndexed
             }
@@ -128,18 +128,10 @@ class PlayerPool(private val context: Context) {
             cellItems[index] = items[index]
 
             when (val item = items[index]) {
-                is FeedItem.Album -> {
-                    // 图片格不占播放器，交给格子自己的计时器
-                    player.clearVideoSurface()
-                    player.pause()
-                    cell.player = null
-                    cellPlaying[index] = null
-                    cell.showAlbum(item)
-                }
+                is FeedItem.Photo -> bindPhoto(index, cell, player, item)
 
                 is FeedItem.Video -> bindVideo(index, cell, player, item.uri)
 
-                is FeedItem.Range -> bindRange(index, cell, player, item, reset = true)
             }
         }
 
@@ -155,10 +147,11 @@ class PlayerPool(private val context: Context) {
             val cell = page.cells.getOrNull(index) ?: continue
             val uri = cellPlaying.getOrNull(index)
             cell.setFavState(uri != null && Favorites.contains(context, uri))
+            cell.setSoundOn(!muted[index])
             cell.setModeText(modeText(index))
-            // 只有自带清单的格（置顶格 / 范围格 / 图片组）才有 ☰
+            // 只有自带清单的格（图片）才有 ☰
             val item = cellItems.getOrNull(index)
-            cell.setListVisible(item is FeedItem.Range || item is FeedItem.Album)
+            cell.setListVisible(item is FeedItem.Photo)
         }
         for (index in useCount until MAX_PLAYERS) {
             page.cells.getOrNull(index)?.setListVisible(false)
@@ -166,15 +159,6 @@ class PlayerPool(private val context: Context) {
     }
 
     private fun modeText(index: Int): String {
-        // 置顶格 / 范围格自带清单，按钮显示的是它自己的走法
-        val item = cellItems.getOrNull(index)
-        if (item is FeedItem.Range && rangeActive()) {
-            return when (item.mode) {
-                FeedItem.Range.MODE_SINGLE -> "单条"
-                FeedItem.Range.MODE_RANDOM -> "随机"
-                else -> "顺序"
-            }
-        }
         return when (modeAt(index)) {
             MODE_ORDER -> "连播"
             MODE_RANDOM -> "随机"
@@ -182,9 +166,28 @@ class PlayerPool(private val context: Context) {
         }
     }
 
+    /**
+     * 图片格：不占播放器，交给格子自己的计时器。
+     * 一张图停留结束就算「这一条播完」：单条循环原地重来，其余按播法换下一条。
+     */
+    private fun bindPhoto(index: Int, cell: VideoCell, player: ExoPlayer, item: FeedItem.Photo) {
+        player.clearVideoSurface()
+        player.pause()
+        cell.player = null
+        cellPlaying[index] = null
+        cell.showPhoto(item)
+        cell.onPhotoFinished = {
+            if (modeAt(index) == MODE_LOOP) {
+                cell.restartPhotoFrame()
+            } else {
+                onEnded?.invoke(index)
+            }
+        }
+    }
+
     /** 把一个视频挂到格子上，续播、默认倍速、ENDED 复位都在这里 */
     private fun bindVideo(index: Int, cell: VideoCell, player: ExoPlayer, uri: Uri) {
-        cell.clearAlbum()
+        cell.clearPhoto()
         cell.player = player
         cellPlaying[index] = uri
         player.repeatMode = if (modeAt(index) == MODE_LOOP) {
@@ -194,81 +197,6 @@ class PlayerPool(private val context: Context) {
         }
         playUri(index, player, uri)
     }
-
-    /**
-     * 范围格：这一格在自己的清单里循环。
-     * 双列/宫格下播完就自己换片，不去翻主列表；单列（只有一格）仍然按原来的翻页逻辑走。
-     */
-    private fun bindRange(
-        index: Int,
-        cell: VideoCell,
-        player: ExoPlayer,
-        item: FeedItem.Range,
-        reset: Boolean
-    ) {
-        if (item.uris.isEmpty()) return
-        cell.clearAlbum()
-        cell.player = player
-        if (reset) {
-            val saved = rangePositions[item.key]
-            rangeCursor[index] = when {
-                saved != null -> saved
-                item.mode == FeedItem.Range.MODE_RANDOM -> Random.nextInt(item.uris.size)
-                else -> 0
-            }
-        }
-        rangeCursor[index] = rangeCursor[index].coerceIn(0, item.uris.size - 1)
-        rangePositions[item.key] = rangeCursor[index]
-        val uri = item.uris[rangeCursor[index]]
-        cellPlaying[index] = uri
-        applyRepeatMode(index)
-        playUri(index, player, uri)
-        cell.showLabel(rangeLabel(item, rangeCursor[index]))
-    }
-
-    /** 范围格播完了：按这一格自己的走法决定换不换片 */
-    fun advanceRangeAt(index: Int) {
-        val item = cellItems.getOrNull(index) as? FeedItem.Range ?: return
-        val player = players.getOrNull(index) ?: return
-        val cell = boundPage?.cells?.getOrNull(index) ?: return
-        if (item.uris.isEmpty()) return
-
-        // 单条循环 / 只有一条：原地重来
-        if (item.uris.size == 1 || item.mode == FeedItem.Range.MODE_SINGLE) {
-            player.seekTo(0)
-            player.play()
-            return
-        }
-
-        saveProgressAt(index)
-        var next = if (item.mode == FeedItem.Range.MODE_RANDOM) {
-            Random.nextInt(item.uris.size)
-        } else {
-            (rangeCursor[index] + 1) % item.uris.size
-        }
-        if (next == rangeCursor[index]) next = (next + 1) % item.uris.size
-        jumpRangeTo(index, next)
-    }
-
-    /** 直接跳到这一格范围里的第 pos 条（范围列表里点某一条用） */
-    fun jumpRangeTo(index: Int, pos: Int) {
-        val item = cellItems.getOrNull(index) as? FeedItem.Range ?: return
-        val player = players.getOrNull(index) ?: return
-        val cell = boundPage?.cells?.getOrNull(index) ?: return
-        if (item.uris.isEmpty()) return
-        saveProgressAt(index)
-        val target = pos.coerceIn(0, item.uris.size - 1)
-        rangeCursor[index] = target
-        rangePositions[item.key] = target
-        val uri = item.uris[target]
-        cellPlaying[index] = uri
-        playUri(index, player, uri)
-        cell.showLabel(rangeLabel(item, target))
-        refreshCellActions()
-    }
-
-    private fun rangeLabel(item: FeedItem.Range, cursor: Int): String =
-        "${item.name}  ${cursor + 1}/${item.uris.size}"
 
     /**
      * 换片：地址一样就不动，省一次解码器重建。
@@ -288,7 +216,6 @@ class PlayerPool(private val context: Context) {
             // 新片子按全局默认倍速起，翻页不会掉回 1.0
             player.setPlaybackParameters(PlaybackParameters(Settings.defaultSpeed))
             player.prepare()
-            ProgressStore.touch(context, uri)
         } else if (broken[index] || player.playbackState == Player.STATE_IDLE) {
             restart(index, player, uri)
         }
@@ -309,20 +236,10 @@ class PlayerPool(private val context: Context) {
         boundPage?.cells?.getOrNull(index)?.showLabel("")
     }
 
-    /** 单列时范围格不接管播放，仍然按原来的模式走 */
-    private fun rangeActive(): Boolean = (boundPage?.paneCount ?: 1) > 1
-
     private fun applyRepeatMode(index: Int) {
         val item = cellItems.getOrNull(index)
         val repeatOne = when (item) {
-            is FeedItem.Album -> false
-            // 多格里按这一格自己的走法；单条循环交给播放器自己绕回去
-            is FeedItem.Range -> if (rangeActive()) {
-                item.mode == FeedItem.Range.MODE_SINGLE
-            } else {
-                modeAt(index) == MODE_LOOP
-            }
-
+            is FeedItem.Photo -> false
             else -> modeAt(index) == MODE_LOOP
         }
         players[index].repeatMode =
@@ -344,19 +261,12 @@ class PlayerPool(private val context: Context) {
     fun itemAt(index: Int): FeedItem? =
         cellItems.getOrNull(index) ?: boundItems.getOrNull(index)
 
-    /** 需要 Uri 的老地方用这个：图片组返回第一张，范围格返回它此刻在放的那条 */
+    /** 需要 Uri 的老地方用这个：图片直接给它的那张 */
     fun uriAt(index: Int): Uri? = cellPlaying.getOrNull(index) ?: when (val item = itemAt(index)) {
         is FeedItem.Video -> item.uri
-        is FeedItem.Album -> item.uris.firstOrNull()
-        is FeedItem.Range -> item.uris.firstOrNull()
+        is FeedItem.Photo -> item.uri
         null -> null
     }
-
-    fun currentUri(): Uri? = uriAt(focused)
-
-    fun playerAt(index: Int): ExoPlayer? = players.getOrNull(index)
-
-    fun focusedIndex(): Int = focused
 
     fun isMuted(index: Int): Boolean = muted.getOrElse(index) { true }
 
@@ -364,7 +274,6 @@ class PlayerPool(private val context: Context) {
     fun toggleMute(index: Int): Boolean {
         if (index !in muted.indices) return true
         muted[index] = !muted[index]
-        if (!muted[index]) focused = index
         applyVolumes()
         return muted[index]
     }
@@ -376,18 +285,14 @@ class PlayerPool(private val context: Context) {
         if (index >= boundItems.size || index >= (boundPage?.paneCount ?: 0)) return
 
         // 图片格：暂停/继续自己的轮播计时
-        if (itemAt(index) is FeedItem.Album) {
+        if (itemAt(index) is FeedItem.Photo) {
             focused = index
-            cell.toggleAlbumPause()
+            cell.togglePhotoPause()
             return
         }
-
         // 这一格之前解码失败过：点一下 = 重新 prepare 再试一次
         if (broken[index] || player.playbackState == Player.STATE_IDLE) {
             val uri = cellPlaying.getOrNull(index) ?: return
-            focused = index
-            muted[index] = false
-            applyVolumes()
             restart(index, player, uri)
             player.play()
             return
@@ -397,8 +302,6 @@ class PlayerPool(private val context: Context) {
             player.pause()
         } else {
             focused = index
-            muted[index] = false
-            applyVolumes()
             player.play()
         }
     }
@@ -423,7 +326,7 @@ class PlayerPool(private val context: Context) {
     }
 
     /**
-     * 给某一格单独换内容（多格联播用），视频和图片组都能接。
+     * 给某一格单独换内容（多格联播用），视频和图片都能接。
      * 双列时两列各走各的，不会因为一列播完把另一列掐断。
      */
     fun showItem(index: Int, item: FeedItem) {
@@ -433,17 +336,10 @@ class PlayerPool(private val context: Context) {
         saveProgressAt(index)
         cellItems[index] = item
         when (item) {
-            is FeedItem.Album -> {
-                player.clearVideoSurface()
-                player.pause()
-                cell.player = null
-                cellPlaying[index] = null
-                cell.showAlbum(item)
-            }
+            is FeedItem.Photo -> bindPhoto(index, cell, player, item)
 
             is FeedItem.Video -> bindVideo(index, cell, player, item.uri)
 
-            is FeedItem.Range -> bindRange(index, cell, player, item, reset = true)
         }
         refreshCellActions()
     }
@@ -461,14 +357,14 @@ class PlayerPool(private val context: Context) {
             wasPlaying[index] = player.isPlaying
             player.pause()
         }
-        boundPage?.cells?.forEach { it.pauseAlbum() }
+        boundPage?.cells?.forEach { it.pausePhoto() }
     }
 
     fun resumeAfterForeground() {
         players.forEachIndexed { index, player ->
             if (wasPlaying[index]) player.play()
         }
-        boundPage?.cells?.forEach { it.resumeAlbum() }
+        boundPage?.cells?.forEach { it.resumePhoto() }
     }
 
     /** 永久丢失音频焦点时调用：清掉待恢复状态，别让回到前台后突然自己出声 */
@@ -479,7 +375,7 @@ class PlayerPool(private val context: Context) {
     fun release() {
         saveBoundProgress()
         players.forEach { it.release() }
-        boundPage?.cells?.forEach { it.clearAlbum() }
+        boundPage?.cells?.forEach { it.clearPhoto() }
         boundPage = null
         boundItems = emptyList()
     }
@@ -490,17 +386,26 @@ class PlayerPool(private val context: Context) {
 
     private fun saveProgressAt(index: Int) {
         val item = cellItems.getOrNull(index)
-        // 图片格没有进度；范围格记它当下在放的那条
-        if (item is FeedItem.Album || item == null) return
+        // 图片格没有进度
+        if (item is FeedItem.Photo || item == null) return
         val uri = cellPlaying.getOrNull(index) ?: (item as? FeedItem.Video)?.uri ?: return
         val player = players.getOrNull(index) ?: return
         if (player.currentMediaItem?.localConfiguration?.uri != uri) return
         ProgressStore.save(context, uri, player.currentPosition, player.duration)
     }
 
+    /**
+     * 声音不再跟着「焦点」走：多格默认全静音，每一格右上角有自己的声音按钮，
+     * 谁开了谁响（可以同时开两格）。单列只有一格，直接出声。
+     */
     private fun applyVolumes() {
+        val pane = boundPage?.paneCount ?: 1
         players.forEachIndexed { index, player ->
-            player.volume = if (index == focused && !muted[index]) 1f else 0f
+            player.volume = when {
+                index >= pane -> 0f
+                muted[index] -> 0f
+                else -> 1f
+            }
         }
     }
 
@@ -517,3 +422,6 @@ class PlayerPool(private val context: Context) {
         const val MODE_RANDOM = 2
     }
 }
+
+
+

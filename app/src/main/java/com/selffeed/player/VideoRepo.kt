@@ -1,13 +1,11 @@
 package com.selffeed.player
 
-import android.content.ContentUris
 import android.content.Context
 import android.net.Uri
-import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 
 /**
- * 视频源：SAF 选中的文件夹 / 系统媒体库。都统一成 content:// Uri 交给播放器，
+ * 视频源：SAF 选中的文件夹。统一成 content:// Uri 交给播放器，
  * 不需要把文件拷贝到应用目录。
  */
 object VideoRepo {
@@ -36,122 +34,48 @@ object VideoRepo {
             .sortedWith { a, b -> naturalCompare(a.first, b.first) }
     }
 
-    /** 递归遍历文件夹，按文件名自然排序（1、2、10 而不是 1、10、2）。耗时操作，放 IO 线程。 */
-    fun listFromTree(context: Context, treeUri: Uri): List<Uri> {
-        val root = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
-        val found = ArrayList<Pair<String, Uri>>()
-        walk(root, found, 0)
-        found.sortWith { a, b -> naturalCompare(a.first, b.first) }
-        return found.map { it.second }
-    }
-
-    /** 媒体库里的一条视频：地址、所在相册、时长 */
-    data class MediaVideo(val uri: Uri, val bucket: String, val durationMs: Long)
+    /** 目录里的一条文件：视频或图片，dir 用来把同一目录的图片攒成一组（图片） */
+    data class TreeEntry(val name: String, val uri: Uri, val mime: String, val dir: String)
 
     /**
-     * 读系统媒体库，按加入时间倒序。
-     * 带上相册名（BUCKET_DISPLAY_NAME）和时长，选片界面要按相册分组、显示时长。
+     * 递归扫目录，视频和图片一起收（图片上限 800 张，防一个相册目录把列表撑爆）。
+     * 以前只收 video/*，所以「目录」这条路永远看不到图；现在两种混着来。
      */
-    fun listVideosFromMediaStore(context: Context): List<MediaVideo> {
-        val result = ArrayList<MediaVideo>()
-        val projection = arrayOf(
-            MediaStore.Video.Media._ID,
-            MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
-            MediaStore.Video.Media.DURATION
-        )
-        context.contentResolver.query(
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-            projection,
-            null,
-            null,
-            MediaStore.Video.Media.DATE_ADDED + " DESC"
-        )?.use { cursor ->
-            val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
-            while (cursor.moveToNext()) {
-                val id = cursor.getLong(idColumn)
-                val bucket = if (cursor.isNull(1)) null else cursor.getString(1)
-                val duration = if (cursor.isNull(2)) 0L else cursor.getLong(2)
-                result.add(
-                    MediaVideo(
-                        ContentUris.withAppendedId(
-                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                            id
-                        ),
-                        bucket?.takeIf { it.isNotBlank() } ?: "其他",
-                        duration
-                    )
-                )
-            }
-        }
-        return result
-    }
-
-    /** 读系统媒体库，只拿地址（老接口，批量导入图片那边还在用同样的写法） */
-    fun listFromMediaStore(context: Context): List<Uri> =
-        listVideosFromMediaStore(context).map { it.uri }
-
-    /** 读系统媒体库里的图片，按加入时间倒序，供「批量导入图片」用 */
-    fun listImagesFromMediaStore(context: Context, limit: Int = 800): List<Uri> {
-        val result = ArrayList<Uri>()
-        context.contentResolver.query(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            arrayOf(MediaStore.Images.Media._ID),
-            null,
-            null,
-            MediaStore.Images.Media.DATE_ADDED + " DESC"
-        )?.use { cursor ->
-            val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-            while (cursor.moveToNext() && result.size < limit) {
-                val id = cursor.getLong(idColumn)
-                result.add(
-                    ContentUris.withAppendedId(
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                        id
-                    )
-                )
-            }
-        }
-        return result
-    }
-
-    /** 扫一个目录（含子目录）里的所有图片，按文件名自然排序 */
-    fun listImagesFromTree(context: Context, treeUri: Uri, limit: Int = 500): List<Uri> {
+    fun listMixedFromTree(context: Context, treeUri: Uri, imageLimit: Int = 800): List<TreeEntry> {
         val root = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
-        val found = ArrayList<Pair<String, Uri>>()
-        walkImages(root, found, 0, limit)
-        found.sortWith { a, b -> naturalCompare(a.first, b.first) }
-        return found.map { it.second }
+        val out = ArrayList<TreeEntry>()
+        walkMixed(root, out, 0, imageLimit, IntArray(1))
+        return out
     }
 
-    private fun walkImages(
+    private fun walkMixed(
         dir: DocumentFile,
-        out: MutableList<Pair<String, Uri>>,
+        out: MutableList<TreeEntry>,
         depth: Int,
-        limit: Int
+        imageLimit: Int,
+        imageCount: IntArray
     ) {
-        if (depth > 6 || out.size >= limit) return
-        val children = runCatching { dir.listFiles() }.getOrDefault(emptyArray())
-        for (file in children) {
-            if (out.size >= limit) return
-            if (file.isDirectory) {
-                walkImages(file, out, depth + 1, limit)
-            } else if (file.type?.startsWith("image/") == true) {
-                out.add((file.name ?: "") to file.uri)
-            }
-        }
-    }
-
-    private fun walk(dir: DocumentFile, out: MutableList<Pair<String, Uri>>, depth: Int) {
         if (depth > 8) return
         val children = runCatching { dir.listFiles() }.getOrDefault(emptyArray())
+        val dirName = dir.name?.takeIf { it.isNotBlank() } ?: "图片"
         for (file in children) {
             if (file.isDirectory) {
-                walk(file, out, depth + 1)
-            } else if (file.type?.startsWith("video/") == true) {
-                out.add((file.name ?: "") to file.uri)
+                walkMixed(file, out, depth + 1, imageLimit, imageCount)
+                continue
+            }
+            val mime = file.type.orEmpty()
+            val name = file.name ?: ""
+            if (mime.startsWith("video/")) {
+                out.add(TreeEntry(name, file.uri, mime, dirName))
+            } else if (mime.startsWith("image/") && imageCount[0] < imageLimit) {
+                imageCount[0]++
+                out.add(TreeEntry(name, file.uri, mime, dirName))
             }
         }
     }
+
+    /** 给外面用的名字比较：图片条目按名字插进视频序列时用 */
+    fun nameCompare(a: String, b: String): Int = naturalCompare(a, b)
 
     /** 文件名自然排序：把连续数字当成数字比较 */
     private fun naturalCompare(a: String, b: String): Int {
@@ -180,3 +104,5 @@ object VideoRepo {
         return (a.length - i) - (b.length - j)
     }
 }
+
+
