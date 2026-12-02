@@ -41,3 +41,16 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }
+
+/**
+ * 仓库是用网页「Upload files」传的：它只覆盖同名文件，不删仓库里多出来的旧文件。
+ * 这三个文件早就删了（Pinned 靠 Range/Album，两个 Overlay 靠 VideoRepo.MediaVideo），
+ * 只要它们还躺在仓库里，编译就一定会报「Unresolved reference」。
+ * 这里在编译任务上按文件名剔掉，仓库里有没有残留都不影响出包。
+ * 想彻底干净，去网页上 Delete file 删掉它们，然后这几行也可以一起删。
+ */
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    exclude("**/Pinned.kt")
+    exclude("**/VideoPickerOverlay.kt")
+    exclude("**/ImagePickerOverlay.kt")
+}

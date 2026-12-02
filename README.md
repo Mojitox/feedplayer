@@ -151,5 +151,5 @@ GlVideoView.kt         GLES2 锐化通路
 
 注意：每次构建用的都是 CI 临时调试签名，**覆盖安装会失败，装新版前先卸载旧版**。
 
-网页「Upload files」只会覆盖同名文件、**不会删除仓库里多出来的旧文件**，所以以前删掉的 `Pinned.kt`、`VideoPickerOverlay.kt`、`ImagePickerOverlay.kt` 会一直留在仓库里，编译时引用已经不存在的 `Range`、`Album`、`MediaVideo`，直接一片红。工作流里加了一步「清理仓库里残留的旧 .kt」：按当前 19 个文件名的白名单清一遍，仓库里有残留也能照常出包。想彻底干净，就在网页上把那几个文件 Delete file 删掉。
+网页「Upload files」只会覆盖同名文件、**不会删除仓库里多出来的旧文件**，所以以前删掉的 `Pinned.kt`、`VideoPickerOverlay.kt`、`ImagePickerOverlay.kt` 会一直留在仓库里，编译时引用已经不存在的 `Range`、`Album`、`MediaVideo`，直接一片红。两道保险：`app/build.gradle.kts` 末尾在 Kotlin 编译任务上按文件名把这三个剔掉（网页上传走的是普通路径，一定能生效）；工作流里还有一步按白名单清理残留。想彻底干净，就在网页上把这几个文件 Delete file 删掉，然后这些保险也可以删。
 
