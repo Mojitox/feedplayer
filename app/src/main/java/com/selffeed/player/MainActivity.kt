@@ -91,6 +91,8 @@ class MainActivity : ComponentActivity() {
     private var swipeStartPage = 0
 
     private var isLandscape = false
+    /** 宫格开关：true = 竖屏四宫格（点底栏「宫格」切换），false = 单列/双列 */
+    private var gridMode = false
     private var source = Source.FOLDER
     private var allItems: List<FeedItem> = emptyList()
     private var baseItems: List<FeedItem> = emptyList()

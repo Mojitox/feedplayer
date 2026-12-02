@@ -268,6 +268,15 @@ class PlayerPool(private val context: Context) {
         null -> null
     }
 
+    /** 某一格的播放器实例（图片格也返回，只是没挂 surface 和素材） */
+    fun playerAt(index: Int): ExoPlayer? = players.getOrNull(index)
+
+    /** 最后一格被点到的格子：单击、双击、收藏都作用在它身上 */
+    fun focusedIndex(): Int = focused.coerceIn(0, MAX_PLAYERS - 1)
+
+    /** 焦点格正在放的那条（图片格给它的那张图） */
+    fun currentUri(): Uri? = uriAt(focusedIndex())
+
     fun isMuted(index: Int): Boolean = muted.getOrElse(index) { true }
 
     /** 返回 true 表示现在是静音状态 */
