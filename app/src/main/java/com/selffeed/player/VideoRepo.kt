@@ -39,7 +39,7 @@ object VideoRepo {
 
     /**
      * 递归扫目录，视频和图片一起收（图片上限 800 张，防一个相册目录把列表撑爆）。
-     * 以前只收 video/*，所以「目录」这条路永远看不到图；现在两种混着来。
+     * 以前只收视频（video 这一大类），所以「目录」这条路永远看不到图；现在两种混着来。
      */
     fun listMixedFromTree(context: Context, treeUri: Uri, imageLimit: Int = 800): List<TreeEntry> {
         val root = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()

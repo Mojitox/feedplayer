@@ -844,8 +844,8 @@ class MainActivity : ComponentActivity() {
         val here = allItems.indexOf(current)
         if (here < 0) {
             restartCell(cell)
-            return
-        } null
+            return null
+        }
         var next = here + step
         if (next >= allItems.size) next %= step
         if (next >= allItems.size) next = 0
