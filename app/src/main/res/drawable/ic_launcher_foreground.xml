@@ -4,12 +4,26 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- 四块像素格：块间只留 1 像素缝（2/108 视口），左上白带播放箭头、右下品牌粉 -->
-    <path android:fillColor="#FFFFFFFF" android:pathData="M23,23h30v30h-30z" />
-    <path android:fillColor="#FF8A8A93" android:pathData="M55,23h30v30h-30z" />
-    <path android:fillColor="#FF8A8A93" android:pathData="M23,55h30v30h-30z" />
-    <path android:fillColor="#FFFF5C7A" android:pathData="M55,55h30v30h-30z" />
-    <!-- 阶梯三角：三大块像素，指向右侧，含 2 单位缝一起居中 -->
-    <path android:fillColor="#FF0B0B0D" android:pathData="M30,26h8v8h8v8h-8v8h-8z" />
+    <!--
+        自适应图标只有中间 72/108 是可见安全区，圆形遮罩实际只留半径 33 左右。
+        整体缩到 0.74（对角约 32.4），四角和「F」一起完整落在安全区内。
+    -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.74"
+        android:scaleY="0.74">
+        <!-- 四块像素格：块间只留 2 单位缝，左上白底放 F、右下品牌粉；
+             白块加一圈极淡的描边，万一把图标放在白底上也不至于整个消失 -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M23,23h30v30h-30z"
+            android:strokeColor="#40000000"
+            android:strokeWidth="2" />
+        <path android:fillColor="#FF8A8A93" android:pathData="M55,23h30v30h-30z" />
+        <path android:fillColor="#FF8A8A93" android:pathData="M23,55h30v30h-30z" />
+        <path android:fillColor="#FFFF5C7A" android:pathData="M55,55h30v30h-30z" />
+        <!-- 像素 F：竖干 + 完整上横 + 中横，不再是一段缺角的折线 -->
+        <path android:fillColor="#FF0B0B0D" android:pathData="M29,25h18v8h-11v4h10v7h-10v7h-7z" />
+    </group>
 </vector>
-

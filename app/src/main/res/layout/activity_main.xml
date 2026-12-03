@@ -149,8 +149,8 @@
 
         <ImageView
             android:id="@+id/splashLogo"
-            android:layout_width="132dp"
-            android:layout_height="132dp"
+            android:layout_width="176dp"
+            android:layout_height="176dp"
             android:layout_gravity="center"
             android:contentDescription="@string/app_name"
             android:src="@drawable/ic_launcher_foreground" />

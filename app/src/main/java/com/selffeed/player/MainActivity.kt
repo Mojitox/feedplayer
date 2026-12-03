@@ -13,6 +13,7 @@ import android.util.LruCache
 import android.view.Gravity
 import android.widget.BaseAdapter
 import android.widget.ImageView
+import java.io.File
 import java.util.concurrent.Executors
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -46,6 +47,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -278,6 +280,12 @@ class MainActivity : ComponentActivity() {
     private val pickVaultFiles =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             if (uris.isNotEmpty()) importVault(uris)
+        }
+
+    /** 保险箱导出：挑一个文件夹，把里面的视频 / 图片拷出去 */
+    private val pickVaultExportDir =
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            if (uri != null) exportVaultTo(uri)
         }
 
     /** 导出配置：池子 + 收藏 + 设置，写成一个 JSON（重装后还能读回来） */
@@ -2930,11 +2938,12 @@ class MainActivity : ComponentActivity() {
 
     // ---------- 保险箱：私有目录，相册和文件管理器都看不到 ----------
 
-    /** 保险箱菜单：导入 / 扫描播放 / 看路径（拷文件用）/ 清空 */
+    /** 保险箱菜单：导入 / 导出 / 扫描播放 / 看路径（拷文件用）/ 清空 */
     private fun showVaultMenu() {
         val root = Vault.dir(this)
         val items = arrayOf(
             "从手机导入视频 / 图片（拷一份进来，原文件不动）",
+            "导出到文件夹…（把保险箱里的内容拷出去）",
             "扫描保险箱并开始播放（替换随机池）",
             "电脑拷文件用的路径（点这里复制）",
             "清空保险箱（只删内容，不删目录）"
@@ -2947,9 +2956,12 @@ class MainActivity : ComponentActivity() {
                         pickVaultFiles.launch(arrayOf("video/*", "image/*"))
                     }.onFailure { toast("这个手机上找不到能选文件的应用") }
 
-                    1 -> scanVault()
+                    1 -> runCatching { pickVaultExportDir.launch(null) }
+                        .onFailure { toast("这个手机上找不到能选文件夹的应用") }
 
-                    2 -> {
+                    2 -> scanVault()
+
+                    3 -> {
                         val path = root.absolutePath
                         runCatching {
                             val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
@@ -2966,7 +2978,7 @@ class MainActivity : ComponentActivity() {
                             .show()
                     }
 
-                    3 -> confirmClearVault()
+                    4 -> confirmClearVault()
                 }
             }
             .setNegativeButton("关闭", null)
@@ -3051,6 +3063,216 @@ class MainActivity : ComponentActivity() {
                     " · 保险箱现在 ${Vault.summary(this@MainActivity)}"
             )
             showImportReport(ok, failed, mismatch, cancelled)
+        }
+    }
+
+    /**
+     * 导出保险箱：选一个文件夹（SAF），把里面的视频 / 图片全部拷出去。
+     * 原件不动；同名自动加 (2)；后台拷、带进度、可取消，失败或中途取消的半截文件会删掉。
+     */
+    private fun exportVaultTo(treeUri: Uri) {
+        val entries = Vault.scan(this, Int.MAX_VALUE)
+        if (entries.isEmpty()) {
+            toast("保险箱是空的，没东西可导")
+            return
+        }
+        // 记下这个文件夹的权限：下次再导同一个目录不用重新点授权
+        runCatching {
+            contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }
+        val picked = DocumentFile.fromTreeUri(this, treeUri)
+        if (picked == null || !picked.canWrite()) {
+            toast("这个文件夹写不进去，换一个再试")
+            return
+        }
+        // 明确成非空类型：下面的子目录函数在 lambda 里捕获它，靠 if 的智能转换不够稳
+        val tree: DocumentFile = picked
+
+        val totalBytes = entries
+            .sumOf { runCatching { it.file.length() }.getOrDefault(0L) }
+            .coerceAtLeast(1L)
+        val vaultRoot = Vault.dir(this)
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+        }
+        val text = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, dp(8), 0, dp(8))
+            text = "准备中…"
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(12), dp(24), dp(4))
+            addView(text)
+            addView(bar)
+        }
+        var cancelled = false
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("导出保险箱 · 0/${entries.size}")
+            .setView(box)
+            .setNegativeButton("取消") { _, _ -> cancelled = true }
+            .setCancelable(false)
+            .show()
+
+        lifecycleScope.launch {
+            var done = 0
+            var ok = 0
+            var failed = 0
+            var copiedBytes = 0L
+
+            val ticker = launch {
+                while (true) {
+                    val overall = ((copiedBytes.toFloat() / totalBytes) * 100)
+                        .toInt().coerceIn(0, 100)
+                    bar.progress = overall
+                    text.text = "第 ${(done + 1).coerceAtMost(entries.size)}/${entries.size} 个 · " +
+                        "${Vault.sizeText(copiedBytes)} / ${Vault.sizeText(totalBytes)}"
+                    dialog.setTitle("导出保险箱 · $overall%")
+                    delay(200L)
+                }
+            }
+
+            withContext(Dispatchers.IO) {
+                // 目录按「保险箱里的相对路径」建：同一个子目录只查/建一次
+                val dirCache = HashMap<String, DocumentFile>()
+                val namesCache = HashMap<String, MutableSet<String>>()
+
+                fun dirAt(segments: List<String>): DocumentFile? {
+                    var current = tree
+                    val key = StringBuilder()
+                    for (seg in segments) {
+                        key.append('/').append(seg)
+                        val cacheKey = key.toString()
+                        val cached = dirCache[cacheKey]
+                        if (cached != null) {
+                            current = cached
+                            continue
+                        }
+                        val found = current.listFiles().firstOrNull {
+                            it.isDirectory && it.name == seg
+                        }
+                        val dir = found ?: current.createDirectory(seg) ?: return null
+                        dirCache[cacheKey] = dir
+                        current = dir
+                    }
+                    return current
+                }
+
+                fun namesIn(dir: DocumentFile, key: String): MutableSet<String> =
+                    namesCache.getOrPut(key) {
+                        runCatching { dir.listFiles().mapNotNull { it.name }.toHashSet() }
+                            .getOrDefault(HashSet())
+                    }
+
+                for (entry in entries) {
+                    if (cancelled) break
+                    val src = entry.file
+                    val size = runCatching { src.length() }.getOrDefault(0L)
+                    var doc: DocumentFile? = null
+                    try {
+                        // 相对保险箱根目录的层级原样搬过去；根下的文件直接放目标目录
+                        val rel = runCatching { src.relativeTo(vaultRoot) }.getOrNull()
+                        val dirSegments = rel?.parentFile?.path
+                            ?.split(File.separatorChar)?.filter { it.isNotBlank() }
+                            ?: emptyList()
+                        val targetDir = dirAt(dirSegments)
+                            ?: throw IllegalStateException("建不了子目录")
+                        val dirKey = dirSegments.joinToString("/")
+                        val name = uniqueDocName(namesIn(targetDir, dirKey), src.name)
+                        doc = targetDir.createFile(mimeOfFile(name), name)
+                            ?: throw IllegalStateException("目标文件夹不让建文件")
+                        contentResolver.openOutputStream(doc.uri)?.use { out ->
+                            src.inputStream().use { input ->
+                                val buf = ByteArray(1 shl 20)
+                                while (true) {
+                                    if (cancelled) throw IllegalStateException("已取消")
+                                    val read = input.read(buf)
+                                    if (read <= 0) break
+                                    out.write(buf, 0, read)
+                                    copiedBytes += read
+                                }
+                                out.flush()
+                            }
+                        }
+                        // 拷完对一下大小，别导出个半截还以为成功
+                        val written = runCatching { doc.length() }.getOrDefault(-1L)
+                        if (size > 0L && written > 0L && written != size) {
+                            throw IllegalStateException("大小不一致")
+                        }
+                        ok++
+                    } catch (t: Throwable) {
+                        runCatching { doc?.delete() }
+                        failed++
+                    } finally {
+                        done++
+                    }
+                }
+            }
+
+            ticker.cancel()
+            runCatching { dialog.dismiss() }
+            if (cancelled) {
+                toast("已取消：已导出的留着，没导完的那个已删掉")
+                return@launch
+            }
+            if (ok == 0) {
+                toast("一个都没导出，检查目标文件夹能不能写")
+                return@launch
+            }
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("导出完成 · $ok 个")
+                .setMessage(
+                    buildString {
+                        append("目标：").append(tree.name ?: "所选文件夹").append('\n')
+                        append("大小：").append(Vault.sizeText(copiedBytes))
+                        append("\n目录：按保险箱里的原子目录还原")
+                        if (failed > 0) append("\n失败 ").append(failed).append(" 个（半截文件已删）")
+                        append("\n\n保险箱里的原件没动。")
+                    }
+                )
+                .setPositiveButton("知道了", null)
+                .show()
+        }
+    }
+
+    /** createFile 的 MIME：按后缀给，省得个别网盘按 MIME 把扩展名改坏 */
+    private fun mimeOfFile(name: String): String =
+        when (name.substringAfterLast('.', "").lowercase()) {
+            "mp4", "m4v" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "ts" -> "video/mp2t"
+            "3gp" -> "video/3gpp"
+            "avi" -> "video/x-msvideo"
+            "flv" -> "video/x-flv"
+            "f4v" -> "video/x-f4v"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "bmp" -> "image/bmp"
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
+            "avif" -> "image/avif"
+            else -> "application/octet-stream"
+        }
+
+    /** 目标文件夹里已有同名就加 (2)(3)，不覆盖别人文件 */
+    private fun uniqueDocName(existing: MutableSet<String>, name: String): String {
+        if (existing.add(name)) return name
+        val dot = name.lastIndexOf('.')
+        val base = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var i = 2
+        while (true) {
+            val candidate = "$base($i)$ext"
+            if (existing.add(candidate)) return candidate
+            i++
         }
     }
 

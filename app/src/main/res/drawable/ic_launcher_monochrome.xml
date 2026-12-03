@@ -4,9 +4,18 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path android:fillColor="#FFFFFFFF" android:pathData="M21,21h30v30h-30z" />
-    <path android:fillColor="#FFFFFFFF" android:pathData="M57,21h30v30h-30z" />
-    <path android:fillColor="#FFFFFFFF" android:pathData="M21,57h30v30h-30z" />
-    <path android:fillColor="#FFFFFFFF" android:pathData="M57,57h30v30h-30z" />
+    <!-- 主题图标（Android 13+）：和前景同一套几何，左上块把完整的 F 扣成镂空 -->
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.74"
+        android:scaleY="0.74">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M23,23h30v30h-30z M29,25h18v8h-11v4h10v7h-10v7h-7z" />
+        <path android:fillColor="#FFFFFFFF" android:pathData="M55,23h30v30h-30z" />
+        <path android:fillColor="#FFFFFFFF" android:pathData="M23,55h30v30h-30z" />
+        <path android:fillColor="#FFFFFFFF" android:pathData="M55,55h30v30h-30z" />
+    </group>
 </vector>
-
