@@ -8,7 +8,7 @@
         android:id="@+id/pager"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:layout_marginBottom="66dp" />
+        android:layout_marginBottom="22dp" />
 
     <TextView
         android:id="@+id/tvHint"
@@ -65,94 +65,78 @@
             android:textSize="11sp" />
     </LinearLayout>
 
-    <!-- 底部胶囊栏：抽屉式，默认收起，点下面那个小箭头展开/收起 -->
+    <!-- 底部胶囊栏：改成一条细横条，8 个按钮排一行，高度只有原来的一半不到 -->
     <LinearLayout
         android:id="@+id/bottomBar"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|center_horizontal"
-        android:layout_marginBottom="54dp"
+        android:layout_marginBottom="42dp"
         android:background="@drawable/bg_bottom_bar"
-        android:gravity="center_horizontal"
-        android:orientation="vertical"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
         android:paddingLeft="6dp"
-        android:paddingTop="3dp"
+        android:paddingTop="2dp"
         android:paddingRight="6dp"
-        android:paddingBottom="3dp"
+        android:paddingBottom="2dp"
         android:visibility="gone">
 
-        <!-- 第一排：来源 -->
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
+        <TextView
+            android:id="@+id/tabList"
+            style="@style/BottomTab"
+            android:text="列表" />
 
-            <TextView
-                android:id="@+id/tabList"
-                style="@style/BottomTab"
-                android:text="列表" />
+        <TextView
+            android:id="@+id/tabFolder"
+            style="@style/BottomTab"
+            android:text="目录" />
 
-            <TextView
-                android:id="@+id/tabFolder"
-                style="@style/BottomTab"
-                android:text="目录" />
+        <TextView
+            android:id="@+id/tabFav"
+            style="@style/BottomTab"
+            android:text="收藏" />
 
-            <TextView
-                android:id="@+id/tabFav"
-                style="@style/BottomTab"
-                android:text="收藏" />
+        <TextView
+            android:id="@+id/tabVault"
+            style="@style/BottomTab"
+            android:text="保险箱" />
 
-            <TextView
-                android:id="@+id/tabVault"
-                style="@style/BottomTab"
-                android:text="保险箱" />
-        </LinearLayout>
+        <TextView
+            android:id="@+id/tabPool"
+            style="@style/BottomTab"
+            android:text="池" />
 
-        <!-- 第二排：池 / 视图 / 开关 -->
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
+        <TextView
+            android:id="@+id/tabGrid"
+            style="@style/BottomTab"
+            android:text="宫格" />
 
-            <TextView
-                android:id="@+id/tabPool"
-                style="@style/BottomTab"
-                android:text="池" />
+        <!-- 方向锁 / 小窗从右侧竖排挪到这 -->
+        <TextView
+            android:id="@+id/btnLock"
+            style="@style/BottomTab"
+            android:text="自由" />
 
-            <TextView
-                android:id="@+id/tabGrid"
-                style="@style/BottomTab"
-                android:text="宫格" />
-
-            <!-- 方向锁 / 小窗从右侧竖排挪到这 -->
-            <TextView
-                android:id="@+id/btnLock"
-                style="@style/BottomTab"
-                android:text="自由" />
-
-            <TextView
-                android:id="@+id/btnPip"
-                style="@style/BottomTab"
-                android:text="小窗" />
-        </LinearLayout>
+        <TextView
+            android:id="@+id/btnPip"
+            style="@style/BottomTab"
+            android:text="小窗" />
     </LinearLayout>
 
     <!-- 抽屉把手：点一下展开底栏，再点收起 -->
     <TextView
         android:id="@+id/btnDrawer"
         android:layout_width="46dp"
-        android:layout_height="26dp"
+        android:layout_height="20dp"
         android:layout_gravity="bottom|center_horizontal"
-        android:layout_marginBottom="14dp"
-        android:background="@drawable/bg_bottom_bar"
+        android:layout_marginBottom="20dp"
+        android:background="@drawable/bg_drawer_handle"
         android:clickable="true"
         android:focusable="true"
         android:gravity="center"
         android:text="▲"
-        android:textColor="#CCFFFFFF"
-        android:textSize="13sp" />
+        android:textColor="#99FFFFFF"
+        android:textSize="10sp" />
 
     <!-- 开场：黑底 logo 淡入，约 1 秒后自动淡出，只在冷启动出现一次 -->
     <FrameLayout

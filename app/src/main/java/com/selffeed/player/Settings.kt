@@ -13,6 +13,7 @@ object Settings {
     private const val KEY_SHARPEN = "sharpen"
     private const val KEY_SPEED = "default_speed"
     private const val KEY_SCOPE = "folder_scope"
+    private const val KEY_SCOPES = "folder_scopes"
     private const val KEY_SHUFFLE = "shuffle"
     private const val KEY_IMAGE_INTERVAL = "image_interval"
 
@@ -45,8 +46,12 @@ object Settings {
     var defaultSpeed: Float = 1f
         private set
 
-    /** 上次选定的扫描范围（根目录或某个子目录） */
+    /** 上次选定的扫描范围（老版本只有一个，留着做迁移用） */
     var folderScope: String? = null
+        private set
+
+    /** 现在扫的是哪些文件夹，可以有多个；每项是一个 tree uri 字符串 */
+    var folderScopes: List<String> = emptyList()
         private set
 
     /** 自动连播时的顺序：false = 顺序，true = 随机 */
@@ -62,6 +67,11 @@ object Settings {
         val speed = prefs(context).getFloat(KEY_SPEED, 1f)
         defaultSpeed = if (speed <= 0f) 1f else speed
         folderScope = prefs(context).getString(KEY_SCOPE, null)
+        folderScopes = prefs(context).getString(KEY_SCOPES, null)
+            ?.split('\n')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?: emptyList()
         shuffle = prefs(context).getBoolean(KEY_SHUFFLE, false)
         imageIntervalMs = prefs(context).getLong(KEY_IMAGE_INTERVAL, 4000L)
     }
@@ -96,9 +106,14 @@ object Settings {
         prefs(context).edit().putFloat(KEY_SPEED, defaultSpeed).apply()
     }
 
-    fun setFolderScope(context: Context, value: String?) {
-        folderScope = value
-        prefs(context).edit().putString(KEY_SCOPE, value).apply()
+    /** 多目录：一次存一整份清单，顺手把第一个写回老键，老逻辑看到的还是「主目录」 */
+    fun setFolderScopes(context: Context, values: List<String>) {
+        folderScopes = values
+        folderScope = values.firstOrNull()
+        prefs(context).edit()
+            .putString(KEY_SCOPES, values.joinToString("\n"))
+            .putString(KEY_SCOPE, folderScope)
+            .apply()
     }
 
     fun setShuffle(context: Context, value: Boolean) {

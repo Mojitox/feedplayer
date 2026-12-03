@@ -13,26 +13,11 @@ object VideoRepo {
     private const val PREF_NAME = "feed_player_pref"
     private const val KEY_TREE_URI = "tree_uri"
 
-    fun saveTreeUri(context: Context, uri: Uri) {
-        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_TREE_URI, uri.toString())
-            .apply()
-    }
-
+    /** 老版本只存了一个树地址，新版本改用 Settings.folderScopes，这里留着做迁移读取 */
     fun loadTreeUri(context: Context): Uri? =
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .getString(KEY_TREE_URI, null)
             ?.let { runCatching { Uri.parse(it) }.getOrNull() }
-    /** 直接子目录，按名字自然排序。用来让用户先挑一层再扫，别几百个片子混在一起 */
-    fun subDirectories(context: Context, treeUri: Uri): List<Pair<String, Uri>> {
-        val root = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
-        val children = runCatching { root.listFiles() }.getOrDefault(emptyArray())
-        return children
-            .filter { it.isDirectory }
-            .map { (it.name ?: "未命名") to it.uri }
-            .sortedWith { a, b -> naturalCompare(a.first, b.first) }
-    }
 
     /** 目录里的一条文件：视频或图片，dir 用来把同一目录的图片攒成一组（图片） */
     data class TreeEntry(val name: String, val uri: Uri, val mime: String, val dir: String)

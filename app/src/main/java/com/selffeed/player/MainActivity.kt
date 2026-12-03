@@ -5,13 +5,21 @@ import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.text.TextUtils
+import android.util.LruCache
+import android.view.Gravity
+import android.widget.BaseAdapter
+import android.widget.ImageView
+import java.util.concurrent.Executors
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.text.InputType
 import android.text.SpannableString
@@ -27,6 +35,7 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.PopupMenu
 import android.widget.ArrayAdapter
 import android.view.animation.DecelerateInterpolator
 import android.widget.ListView
@@ -79,6 +88,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var btnDrawer: TextView
     private lateinit var tabGrid: TextView
 
+    /** 底栏现在是不是展开着（默认收起，进小窗再回来要恢复原样） */
+    private var drawerOpen = false
+
     private var currentPage = 0
 
     /** 用户翻页代数：每次真的换页 +1。自动跳页排了队等 pager 停稳，靠它判断「人已经走了」 */
@@ -130,7 +142,8 @@ class MainActivity : ComponentActivity() {
     private val cellHistory = Array(4) { ArrayDeque<FeedItem>() }
     /** ↩ 退掉的那些，↪ 能再往前捡回来（最多 30 条） */
     private val cellForward = Array(4) { ArrayDeque<FeedItem>() }
-    private var folderRoot: Uri? = null
+    /** 「目录」可以选好几个文件夹，扫的时候全部扫、合并去重 */
+    private val folderScopes = ArrayList<Uri>()
     private var autoNext = false
     private var rotationLocked = false
     private var pipEnabled = false
@@ -167,19 +180,27 @@ class MainActivity : ComponentActivity() {
 
     private val pickFolder =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            val uri = result.data?.data ?: return@registerForActivityResult
-            if (result.resultCode != RESULT_OK) return@registerForActivityResult
+            val uri = result.data?.data
+            if (result.resultCode != RESULT_OK || uri == null) {
+                // 这一下没选（按了返回）：已选的别丢，提醒一句从菜单里接着扫
+                if (folderScopes.isNotEmpty()) {
+                    toast("已保存 ${folderScopes.size} 个文件夹，从「目录 → 重新扫描」开始")
+                }
+                return@registerForActivityResult
+            }
             runCatching {
                 contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             }
-            VideoRepo.saveTreeUri(this, uri)
-            scanIntoPool = true
+            if (folderScopes.none { it.toString() == uri.toString() }) {
+                folderScopes.add(uri)
+            }
+            persistScopes()
             source = Source.FOLDER
             setTabHighlight()
-            loadFolder(uri)
+            askAddMoreOrScan()
         }
 
     /** 哪一格正在等用户挑文件（换内容用），选完即清 */
@@ -463,9 +484,11 @@ class MainActivity : ComponentActivity() {
         refreshFavButton()
 
         poolMode = loadPool().isNotEmpty()
-        val tree = VideoRepo.loadTreeUri(this)
-        if (tree != null) {
-            loadFolder(tree)
+        val scopes = loadScopes()
+        if (scopes.isNotEmpty()) {
+            folderScopes.clear()
+            folderScopes.addAll(scopes)
+            scanScopes(rewash = false)
         } else if (poolMode) {
             // 还没选过目录：直接把池子铺出来
             applyPoolNow()
@@ -512,6 +535,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         abandonAudioFocus()
         pool.release()
+        poolThumbPool.shutdownNow()
         super.onDestroy()
     }
 
@@ -557,14 +581,15 @@ class MainActivity : ComponentActivity() {
         applyPipUi(isInPictureInPictureMode)
     }
 
-    /** 小窗里只留画面，按钮全部收起来，底部那条黑边也去掉 */
+    /** 小窗里只留画面，按钮全部收起来；回到全屏时底栏按原来的开合状态恢复，别自己弹出来挡画面 */
     private fun applyPipUi(pip: Boolean) {
         val visibility = if (pip) View.GONE else View.VISIBLE
-        findViewById<View>(R.id.bottomBar).visibility = visibility
         findViewById<View>(R.id.sideBar).visibility = visibility
+        bottomBar.visibility = if (pip || !drawerOpen) View.GONE else View.VISIBLE
+        btnDrawer.visibility = visibility
 
         val lp = pager.layoutParams as FrameLayout.LayoutParams
-        lp.bottomMargin = if (pip) 0 else dp(66)
+        lp.bottomMargin = if (pip) 0 else dp(22)
         pager.layoutParams = lp
 
         if (pip) {
@@ -932,8 +957,11 @@ class MainActivity : ComponentActivity() {
         }
         // 全被占光了也不能让队列空着，退回完整列表
         baseQueue = left.ifEmpty { plain.ifEmpty { displayItems } }
-        // 队列变了，格位游标按当前内容重新对齐，别指到别人身上
+        // 队列变了，格位游标按当前内容重新对齐，别指到别人身上；
+        // 临时队列的格不动：它显示的是队列内容，但主队列游标得接着原来的往下走，
+        // 不能按队列那条去主队列里找（会让后面几屏重复或跳条）
         for (i in 0 until PlayerPool.MAX_PLAYERS) {
+            if (cellTemp.getOrNull(i) != null) continue
             if (baseQueue.isEmpty()) {
                 cellPos[i] = i
                 continue
@@ -944,28 +972,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 临时格在屏快照里的下一帧：单条循环原地不动，顺序/随机才往下走 */
-    private fun nextTempItem(cell: Int): FeedItem? {
-        val list = cellTemp[cell] ?: return null
+    /** 临时队列当前这一条（只算，不动任何状态）；队列空了返回 null */
+    private fun tempItemAt(cell: Int): FeedItem? {
+        val list = cellTemp.getOrNull(cell) ?: return null
         if (list.isEmpty()) return null
-        val mode = cellTempPlayMode[cell]
-        if (mode == PlayerPool.MODE_LOOP || list.size <= 1) return cellShown[cell]
-        val pos = if (mode == PlayerPool.MODE_RANDOM) {
-            var pick = cellTempPos[cell]
-            var guard = 0
-            while (pick == cellTempPos[cell] && guard++ < 24) pick = Random.nextInt(list.size)
-            pick
-        } else {
-            (cellTempPos[cell] + 1) % list.size
-        }
-        cellTempPos[cell] = pos
+        val pos = cellTempPos.getOrNull(cell)?.coerceIn(0, list.size - 1) ?: 0
         val uri = list[pos]
-        val mime = contentResolver.getType(uri) ?: ""
-        return if (mime.startsWith("image")) {
-            FeedItem.Photo(uri)
-        } else {
-            FeedItem.Video(uri)
-        }
+        val mime = runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty()
+        return if (mime.startsWith("image")) FeedItem.Photo(uri) else FeedItem.Video(uri)
     }
 
     /** 换片之前先把当前这条压进这一格的历史，↩ 才有得退；同时前进栈作废 */
@@ -1187,7 +1201,8 @@ class MainActivity : ComponentActivity() {
         }
         cellShown[cell] = item
         pool.showItem(cell, item)
-        writeCellSnapshot(cell, item)
+        // 不写屏快照：快照里这一格要一直留着「主队列里本来该播的」那条，
+        // 临时队列播到第几条只由 cellTempPos 决定，退出时各屏才好各还原各的
         cellAt(cell)?.showLabel("临时 ${pos + 1}/${list.size}")
         syncCellArrows()
     }
@@ -1286,7 +1301,7 @@ class MainActivity : ComponentActivity() {
         showTempFrame(cell)
     }
 
-    /** 退出临时内容：队列和单张替换都还原成换之前那一条 */
+    /** 退出临时内容：队列和单张替换都还原；队列按「各屏各还原」，单张替换回到换之前那一条 */
     private fun exitTemp(cell: Int) {
         val backup = cellTempBackup[cell]
         val queue = cellTemp[cell]
@@ -1300,22 +1315,31 @@ class MainActivity : ComponentActivity() {
         cellTempBack[cell].clear()
         cellTempForward[cell].clear()
         if (queue != null) pool.setMode(cell, cellTempMode[cell])
-        if (backup != null) {
-            cellShown[cell] = backup
-            pool.showItem(cell, backup)
-            writeCellSnapshot(cell, backup)
+        // 队列退出：当前这一屏用它自己快照里的那条，别的屏也一样，各还原各的；
+        // 单张替换没有队列，直接回换之前那一条
+        val own = if (queue != null) adapter.itemsFor(currentPage).getOrNull(cell) else null
+        val target = own ?: backup
+        if (target != null) {
+            cellShown[cell] = target
+            pool.showItem(cell, target)
+            if (queue == null) {
+                writeCellSnapshot(cell, target)
+            }
             if (screenItems == null) {
                 val at = currentPage * adapter.perPage.coerceAtLeast(1) + cell
                 if (at in allItems.indices) {
                     val copy = allItems.toMutableList()
-                    copy[at] = backup
+                    copy[at] = target
                     allItems = copy
-                    adapter.replaceAt(at, backup)
+                    adapter.replaceAt(at, target)
                 }
             }
         }
         // 临时内容退掉了，这几条重新放回主队列
+        val cursor = cellPos[cell]
         rebuildBaseQueue()
+        // 这一格的主队列游标接着原来的往下走，别因为退出队列跳回去、让后面几屏重复
+        cellPos[cell] = cursor.coerceIn(0, (baseQueue.size - 1).coerceAtLeast(0))
         pool.refreshCellActions()
         syncCellArrows()
         toast("已回到原来的内容")
@@ -1667,10 +1691,24 @@ class MainActivity : ComponentActivity() {
         if (baseQueue.isEmpty()) return
         val items = ArrayList<FeedItem>(4)
         for (cell in 0 until 4) {
-            // 临时队列的格：跟着临时队列自己的播法走，不掺主队列
+            // 临时队列的格：显不显示由队列说了算，但快照里存的是它「本来该播」的主队列条目，
+            // 这样退出队列时每一屏都能各还原各的，不用统一回到设队列时那一条
             if (cellTemp[cell] != null) {
-                val item = nextTempItem(cell) ?: cellShown[cell] ?: baseQueue[0]
-                cellShown[cell] = item
+                val baseMode = cellTempMode.getOrNull(cell) ?: Settings.splitMode(this, cell)
+                val item = when (baseMode) {
+                    PlayerPool.MODE_ORDER -> {
+                        var p = cellPos[cell] + 4
+                        if (p >= baseQueue.size) p %= 4
+                        if (p >= baseQueue.size) p = 0
+                        cellPos[cell] = p
+                        baseQueue[p]
+                    }
+
+                    PlayerPool.MODE_RANDOM ->
+                        nextRandomItem(cellTempBackup[cell]) ?: baseQueue[0]
+
+                    else -> cellTempBackup[cell] ?: cellShown[cell] ?: baseQueue[0]
+                }
                 items.add(item)
                 continue
             }
@@ -1949,64 +1987,97 @@ class MainActivity : ComponentActivity() {
         tabPool.setTextColor(if (loadPool().isNotEmpty()) 0xFFFFFFFF.toInt() else 0x66FFFFFF)
     }
 
-    /** 底栏抽屉：点把手展开，再点收起（默认收起，画面不挡） */
+    /** 底栏抽屉：点把手展开，再点收起（默认收起，画面不挡）；记住开合状态，进出小窗不乱跳 */
     private fun toggleBottomBar() {
         val show = bottomBar.visibility != View.VISIBLE
+        drawerOpen = show
         bottomBar.visibility = if (show) View.VISIBLE else View.GONE
         btnDrawer.text = if (show) "▼" else "▲"
     }
 
-    /** 「目录」：选新文件夹（换根）或在当前目录里换一层，两件事并成一个入口 */
+    /**
+     * 「目录」：可以选好几个文件夹，选完一个问一句「再选一个 / 开始扫描」。
+     * 扫的时候每个都扫一遍，再按 uri 去重、按文件名混排。
+     */
     private fun showFolderMenu() {
-        val root = folderRoot ?: VideoRepo.loadTreeUri(this)
-        val labels = ArrayList<String>()
-        labels.add("选一个新文件夹（换根目录）")
-        if (root != null) labels.add("在当前目录里换一层（现在：${scopeLabel()}）")
+        val actions = ArrayList<Pair<String, () -> Unit>>()
+        actions.add("＋ 添加文件夹（可连续选多个）" to { startPickFolder() })
+        if (folderScopes.isNotEmpty()) {
+            actions.add("重新扫描（${folderScopes.size} 个文件夹）" to {
+                scanIntoPool = true
+                scanScopes()
+            })
+            actions.add("查看这 ${folderScopes.size} 个文件夹" to { showScopeList() })
+            actions.add("清空目录（只清记录，不动文件）" to { confirmClearScopes() })
+        }
         AlertDialog.Builder(this)
-            .setTitle("目录")
-            .setItems(labels.toTypedArray()) { _, which ->
-                if (which == 0) {
-                    suppressPip = true
-                    runCatching { pickFolder.launch(folderIntent()) }
-                        .onFailure { toast("这个手机上找不到能选文件夹的应用") }
-                } else {
-                    openScopePicker()
-                }
+            .setTitle(if (folderScopes.isEmpty()) "目录" else "目录（${folderScopes.size} 个）")
+            .setItems(actions.map { it.first }.toTypedArray()) { _, which ->
+                actions[which].second()
             }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    /** 现在扫的是哪一层：全部 / 某个子目录的名字 */
-    private fun scopeLabel(): String {
-        val root = folderRoot ?: return "还没选过目录"
-        val scope = Settings.folderScope?.let { runCatching { Uri.parse(it) }.getOrNull() }
-        if (scope == null || scope == root) return "全部（含所有子目录）"
-        val seg = scope.lastPathSegment ?: return "全部（含所有子目录）"
-        val decoded = runCatching { Uri.decode(seg) }.getOrDefault(seg)
-        // SAF 的 document id 形如 primary:Movies/xxx，取最后一段当名字
-        val name = decoded.substringAfterLast('/').substringAfterLast(':')
-        return name.ifBlank { "当前子目录" }
+    private fun startPickFolder() {
+        suppressPip = true
+        runCatching { pickFolder.launch(folderIntent()) }
+            .onFailure { toast("这个手机上找不到能选文件夹的应用") }
     }
 
-    /** 「范围」：在子目录里挑一层（或回到全部），扫完当新的一组随机内容 */
-    private fun openScopePicker() {
-        val root = folderRoot ?: VideoRepo.loadTreeUri(this)
-        if (root == null) {
-            toast("还没选过目录：先点「目录」选一个")
-            return
-        }
-        scanIntoPool = true
-        lifecycleScope.launch {
-            val dirs = withContext(Dispatchers.IO) {
-                VideoRepo.subDirectories(this@MainActivity, root)
+    /** 选完一个先别急着扫：再选一个还是开始，多目录就靠这一句 */
+    private fun askAddMoreOrScan() {
+        val names = folderScopes.joinToString("\n") { "· ${folderName(it)}" }
+        AlertDialog.Builder(this)
+            .setTitle("已选 ${folderScopes.size} 个文件夹")
+            .setMessage(names)
+            .setPositiveButton("开始扫描") { _, _ ->
+                scanIntoPool = true
+                scanScopes()
             }
-            if (dirs.isEmpty()) {
-                toast("这个目录没有子目录，只有它自己")
-            } else {
-                showScopePicker(root, dirs)
+            .setNeutralButton("再选一个") { _, _ -> startPickFolder() }
+            .setNegativeButton("取消", null)
+            .setCancelable(false)
+            .show()
+    }
+
+    private fun folderName(uri: Uri): String {
+        val seg = uri.lastPathSegment ?: return "未命名"
+        val decoded = runCatching { Uri.decode(seg) }.getOrDefault(seg)
+        val name = decoded.substringAfterLast(':').substringAfterLast('/')
+        return name.ifBlank { "未命名" }
+    }
+
+    private fun persistScopes() {
+        Settings.setFolderScopes(this, folderScopes.map { it.toString() })
+    }
+
+    private fun loadScopes(): List<Uri> {
+        val saved = Settings.folderScopes.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+        if (saved.isNotEmpty()) return saved
+        // 老版本只存了一个 tree_uri：迁移成一条
+        return VideoRepo.loadTreeUri(this)?.let { listOf(it) } ?: emptyList()
+    }
+
+    private fun showScopeList() {
+        AlertDialog.Builder(this)
+            .setTitle("正在扫描的文件夹")
+            .setMessage(folderScopes.joinToString("\n") { "· ${folderName(it)}" })
+            .setPositiveButton("好", null)
+            .show()
+    }
+
+    private fun confirmClearScopes() {
+        AlertDialog.Builder(this)
+            .setTitle("清空目录")
+            .setMessage("只清这份目录记录，手机里的文件不动；下次要播得重新选。")
+            .setPositiveButton("清空") { _, _ ->
+                folderScopes.clear()
+                persistScopes()
+                toast("目录已清空")
             }
-        }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun refreshFavButton() {
@@ -2019,19 +2090,9 @@ class MainActivity : ComponentActivity() {
     // ---------- 长按菜单 ----------
 
     /**
-     * 按需把菜单里某些项拿掉（四宫格不放「音量与亮度」）。
-     * 同时给出「显示下标 → 原下标」的映射，when 分支仍然按原来的编号写。
+     * 格子右上角 ⋯ 的菜单：以前是一个十几项的 AlertDialog，整屏宽、整屏长；
+     * 现在改成贴着这个 ⋯ 弹出的窄菜单，常用项放外面，其余收进「更多 / 播放速度」子菜单。
      */
-    private fun menuIndexMap(total: Int, hide: IntArray): IntArray =
-        (0 until total).filter { it !in hide }.toIntArray()
-
-    private fun menuLabels(all: Array<String>, hide: IntArray): Array<String> =
-        menuIndexMap(all.size, hide).map { all[it] }.toTypedArray()
-
-    /** 视频格要藏的项：10 = 音量与亮度（只在四宫格藏） */
-    private fun videoMenuHide(): IntArray =
-        if (adapter.perPage >= 4) intArrayOf(10) else intArrayOf()
-
     private fun showCellMenu(index: Int) {
         val item = pool.itemAt(index) ?: return
         if (item is FeedItem.Photo) {
@@ -2041,74 +2102,121 @@ class MainActivity : ComponentActivity() {
         val video = item as? FeedItem.Video ?: return
         val uri = video.uri
         val player = pool.playerAt(index) ?: return
+        val anchor = cellAt(index)?.menuAnchor ?: return
+        val hasTemp = cellTemp.getOrNull(index) != null
 
-        val allItems = arrayOf(
-            if (Favorites.contains(this, uri)) "取消收藏" else "收藏到收藏夹",
-            "声音：${if (pool.isMuted(index)) "静音（点这里开）" else "开（点这里关）"}",
-            "播放速度（${speedLabel(player.playbackParameters.speed)}）",
-            "从头播放",
-            "画面：${frameModeLabel()}（点这里切换）",
-            if (Settings.sharpen) "锐化：关" else "锐化：开（仅单列生效）",
-            "视频信息",
-            "用其他应用打开",
-            "从当前列表移除",
-            if (adapter.perPage >= 2) {
-                // 双列 / 四宫格：多格都是每格自己一套播法，这里直接改当前这一格
-                "这一格的播法：${modeLabel(pool.modeAt(index))}"
-            } else {
-                "播完怎么走：${modeLabel(globalMode())}"
-            },
-            "音量与亮度（多格也能调）",
-            "这一格换成临时队列（多选视频/图片）",
-            "退出临时内容，回到原来的",
-            "临时队列播法：${tempModeLabel(cellTempPlayMode[index])}（点这里切）",
-            "往临时队列里再加几条（视频/图片可混排）",
-            "这一格换位置（挪到第几格）"
-        )
-        // 四宫格：格子小，不放「音量与亮度」这一项（保留 which → 原索引的对应）
-        val items = menuLabels(allItems, videoMenuHide())
-        val map = menuIndexMap(allItems.size, videoMenuHide())
+        // 每一项固定一个 id，点回来按 id 分发，隐藏/增删都不会串
+        val idFav = 1
+        val idSound = 2
+        val idMode = 3
+        val idReplace = 4
+        val idTempNew = 5
+        val idTempAppend = 6
+        val idTempMode = 7
+        val idTempExit = 8
+        val idFrame = 9
+        val idSpeedBase = 100
+        val idSpeedDefault = 90
+        val idRestart = 10
+        val idSharpen = 11
+        val idInfo = 12
+        val idOpen = 13
+        val idVolBright = 14
+        val idMove = 15
+        val idRemove = 16
+        val speeds = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
 
-        AlertDialog.Builder(this)
-            .setTitle(displayName(uri))
-            .setItems(items) { _, which ->
-                when (map[which]) {
-                    0 -> {
-                        val added = Favorites.toggle(this, uri)
-                        toast(if (added) "已加入收藏夹" else "已移出收藏夹")
-                        refreshFavButton()
-                        if (source == Source.FAVORITES) {
-                            loadFavorites(currentPage * adapter.perPage)
-                        }
-                    }
-                    1 -> {
-                        toggleCellSound(index)
-                        pool.refreshCellActions()
-                        syncCellArrows()
-                    }
-                    2 -> showSpeedMenu(index)
-                    3 -> {
-                        // 从头播 = 把进度记忆也清掉，否则下次进来还会跳回原处
-                        ProgressStore.clear(this, uri)
-                        player.seekTo(0)
-                        player.play()
-                    }
-                    4 -> showFrameMenu()
-                    5 -> toggleSharpen()
-                    6 -> showVideoInfo(index, uri)
-                    7 -> openWithOtherApp(uri)
-                    8 -> removeFromList(item)
-                    9 -> if (adapter.perPage >= 2) showModeDialog(index) else showModeDialog(null)
-                    10 -> showVolumeBrightnessDialog()
-                    11 -> askReplaceQueue(index)
-                    12 -> exitTemp(index)
-                    13 -> cycleTempMode(index)
-                    14 -> appendTempFromMenu(index)
-                    15 -> askMoveCell(index)
-                }
+        val popup = PopupMenu(this, anchor)
+        popup.menu.apply {
+            add(
+                0, idFav, 0,
+                if (Favorites.contains(this@MainActivity, uri)) "取消收藏" else "收藏"
+            )
+            add(0, idSound, 1, "声音：${if (pool.isMuted(index)) "静音" else "开"}")
+            add(
+                0, idMode, 2,
+                if (adapter.perPage >= 2) "播法：${modeLabel(pool.modeAt(index))}"
+                else "播完：${modeLabel(globalMode())}"
+            )
+            add(0, idReplace, 3, "换这一格的内容…")
+            val temp = addSubMenu(0, 20, 4, "临时队列")
+            temp.add(0, idTempNew, 0, "换成临时队列…")
+            if (hasTemp) {
+                temp.add(0, idTempAppend, 1, "队列里加几条…")
+                temp.add(0, idTempMode, 2, "队列播法：${tempModeLabel(cellTempPlayMode[index])}")
+                temp.add(0, idTempExit, 3, "退出临时内容")
             }
-            .setNeutralButton("换这一格的内容") { _, _ -> askReplaceCell(index) }
-            .show()
+            add(0, idFrame, 5, "画面：${frameModeLabel()}")
+            val speed = addSubMenu(
+                0, 21, 6, "播放速度（${speedLabel(player.playbackParameters.speed)}）"
+            )
+            speeds.forEachIndexed { i, s -> speed.add(0, idSpeedBase + i, i, speedLabel(s)) }
+            speed.add(0, idSpeedDefault, speeds.size, "设为所有视频默认")
+            val more = addSubMenu(0, 22, 7, "更多")
+            more.add(0, idRestart, 0, "从头播放")
+            more.add(0, idSharpen, 1, if (Settings.sharpen) "锐化：关" else "锐化：开")
+            more.add(0, idInfo, 2, "视频信息")
+            more.add(0, idOpen, 3, "用其他应用打开")
+            if (adapter.perPage < 4) more.add(0, idVolBright, 4, "音量与亮度")
+            if (adapter.perPage >= 2) more.add(0, idMove, 5, "换位置…")
+            more.add(0, idRemove, 6, "从列表移除")
+        }
+        popup.setOnMenuItemClickListener { mi ->
+            val id = mi.itemId
+            when {
+                id == idFav -> {
+                    val added = Favorites.toggle(this, uri)
+                    toast(if (added) "已加入收藏夹" else "已移出收藏夹")
+                    refreshFavButton()
+                    if (source == Source.FAVORITES) {
+                        loadFavorites(currentPage * adapter.perPage)
+                    }
+                }
+
+                id == idSound -> {
+                    toggleCellSound(index)
+                    pool.refreshCellActions()
+                    syncCellArrows()
+                }
+
+                id == idMode ->
+                    if (adapter.perPage >= 2) showModeDialog(index) else showModeDialog(null)
+
+                id == idReplace -> askReplaceCell(index)
+                id == idTempNew -> askReplaceQueue(index)
+                id == idTempAppend -> appendTempFromMenu(index)
+                id == idTempMode -> cycleTempMode(index)
+                id == idTempExit -> exitTemp(index)
+                id == idFrame -> showFrameMenu()
+                id == idSpeedDefault -> {
+                    Settings.setDefaultSpeed(this, player.playbackParameters.speed)
+                    pool.applyDefaultSpeed()
+                    toast("默认速度已设为 ${speedLabel(player.playbackParameters.speed)}")
+                }
+
+                id in idSpeedBase until idSpeedBase + speeds.size -> {
+                    val speed = speeds[id - idSpeedBase]
+                    player.setPlaybackParameters(PlaybackParameters(speed))
+                    toast("已切到 ${speedLabel(speed)}")
+                }
+
+                id == idRestart -> {
+                    // 从头播 = 把进度记忆也清掉，否则下次进来还会跳回原处
+                    ProgressStore.clear(this, uri)
+                    player.seekTo(0)
+                    player.play()
+                }
+
+                id == idSharpen -> toggleSharpen()
+                id == idInfo -> showVideoInfo(index, uri)
+                id == idOpen -> openWithOtherApp(uri)
+                id == idVolBright -> showVolumeBrightnessDialog()
+                id == idMove -> askMoveCell(index)
+                id == idRemove -> removeFromList(item)
+            }
+            true
+        }
+        popup.show()
     }
 
     // ---------- 每一格自己的列表 ----------
@@ -2321,31 +2429,47 @@ class MainActivity : ComponentActivity() {
 
     /** 图片格 ⋯：图片没有自带清单，只留停留时长 + 通用格操作 */
     private fun showPhotoMenu(item: FeedItem.Photo, index: Int) {
+        val anchor = cellAt(index)?.menuAnchor ?: return
+        val hasTemp = cellTemp.getOrNull(index) != null
         val seconds = (Settings.imageIntervalMs / 1000L).coerceAtLeast(1L)
-        val allItems = arrayOf(
-            "图片停留时长：${seconds} 秒（点这里改）",
-            "移出列表（图片文件不动）",
-            "这一格换成临时队列（多选视频/图片）",
-            "退出临时内容，回到原来的",
-            "临时队列播法：${tempModeLabel(cellTempPlayMode[index])}（点这里切）",
-            "往临时队列里再加几条（视频/图片可混排）",
-            "这一格换位置（挪到第几格）"
-        )
-        AlertDialog.Builder(this)
-            .setTitle(item.displayName)
-            .setItems(allItems) { _, which ->
-                when (which) {
-                    0 -> showPhotoIntervalDialog()
-                    1 -> removeFromList(item)
-                    2 -> askReplaceQueue(index)
-                    3 -> exitTemp(index)
-                    4 -> cycleTempMode(index)
-                    5 -> appendTempFromMenu(index)
-                    6 -> askMoveCell(index)
-                }
+        val idInterval = 1
+        val idReplace = 2
+        val idTempNew = 3
+        val idTempAppend = 4
+        val idTempMode = 5
+        val idTempExit = 6
+        val idMove = 7
+        val idRemove = 8
+
+        // 图片格也是同一个窄菜单，不再整屏铺
+        val popup = PopupMenu(this, anchor)
+        popup.menu.apply {
+            add(0, idInterval, 0, "停留：${seconds} 秒…")
+            add(0, idReplace, 1, "换这一格的内容…")
+            val temp = addSubMenu(0, 30, 2, "临时队列")
+            temp.add(0, idTempNew, 0, "换成临时队列…")
+            if (hasTemp) {
+                temp.add(0, idTempAppend, 1, "队列里加几条…")
+                temp.add(0, idTempMode, 2, "队列播法：${tempModeLabel(cellTempPlayMode[index])}")
+                temp.add(0, idTempExit, 3, "退出临时内容")
             }
-            .setNeutralButton("换这一格的内容") { _, _ -> askReplaceCell(index) }
-            .show()
+            if (adapter.perPage >= 2) add(0, idMove, 3, "换位置…")
+            add(0, idRemove, 4, "移出列表")
+        }
+        popup.setOnMenuItemClickListener { mi ->
+            when (mi.itemId) {
+                idInterval -> showPhotoIntervalDialog()
+                idReplace -> askReplaceCell(index)
+                idTempNew -> askReplaceQueue(index)
+                idTempAppend -> appendTempFromMenu(index)
+                idTempMode -> cycleTempMode(index)
+                idTempExit -> exitTemp(index)
+                idMove -> askMoveCell(index)
+                idRemove -> removeFromList(item)
+            }
+            true
+        }
+        popup.show()
     }
 
     /** 图片停留时长：全局一个值，所有图片格一起变 */
@@ -2370,28 +2494,6 @@ class MainActivity : ComponentActivity() {
         applyList(baseItems, "列表是空的", anchor)
     }
 
-
-    private fun showSpeedMenu(index: Int) {
-        val player = pool.playerAt(index) ?: return
-        val speeds = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
-        val labels = speeds.map { speedLabel(it) }.toMutableList()
-        labels.add("设为所有视频的默认速度")
-
-        AlertDialog.Builder(this)
-            .setTitle("播放速度")
-            .setItems(labels.toTypedArray()) { _, which ->
-                if (which < speeds.size) {
-                    player.setPlaybackParameters(PlaybackParameters(speeds[which]))
-                    toast("已切到 ${labels[which]}")
-                } else {
-                    val speed = player.playbackParameters.speed
-                    Settings.setDefaultSpeed(this, speed)
-                    pool.applyDefaultSpeed()
-                    toast("以后打开的视频都用 ${speedLabel(speed)}")
-                }
-            }
-            .show()
-    }
 
     private fun showVideoInfo(index: Int, uri: Uri) {
         val player = pool.playerAt(index)
@@ -2603,7 +2705,28 @@ class MainActivity : ComponentActivity() {
             applyPlayModes()
             // 这一页现在是当前页了：回调必须重新接上（它可能是在后台被 bind 的）
             wirePage(holder.page)
-            pool.attach(holder.page, adapter.itemsFor(position))
+            // 临时队列的格不看屏快照里存的旧条目：每屏都以队列「现在这一条」为准，
+            // 不然上滑/下滑会把这一格带回它几屏之前播过的内容
+            val items = adapter.itemsFor(position).toMutableList()
+            if (adapter.perPage >= 4 && cellTemp.any { it != null }) {
+                for (i in items.indices) {
+                    if (cellTemp.getOrNull(i) != null) {
+                        tempItemAt(i)?.let {
+                            cellShown[i] = it
+                            items[i] = it
+                        }
+                    }
+                }
+            }
+            pool.attach(holder.page, items)
+            // 挂完把「临时 n/m」的角标也补回去，上滑换屏后不会丢
+            if (adapter.perPage >= 4) {
+                for (i in items.indices) {
+                    val queue = cellTemp.getOrNull(i) ?: continue
+                    if (queue.isEmpty()) continue
+                    cellAt(i)?.showLabel("临时 ${cellTempPos[i] + 1}/${queue.size}")
+                }
+            }
             syncCellArrows()
             refreshFavButton()
             updateSideButtons()
@@ -2650,57 +2773,27 @@ class MainActivity : ComponentActivity() {
 
     // ---------- 数据加载 ----------
 
-    private fun loadFolder(treeUri: Uri) {
-        folderRoot = treeUri
-        showHint("正在扫描文件夹…")
-        lifecycleScope.launch {
-            val dirs = withContext(Dispatchers.IO) {
-                VideoRepo.subDirectories(this@MainActivity, treeUri)
-            }
-            val saved = Settings.folderScope
-                ?.let { runCatching { Uri.parse(it) }.getOrNull() }
-                ?.takeIf { scopeBelongsTo(treeUri, it) }
-
-            when {
-                // 子目录够多才值得让用户先挑一层，只有一个就懒得问
-                dirs.size >= 2 && saved == null -> showScopePicker(treeUri, dirs)
-                else -> scanTree(saved ?: treeUri)
-            }
+    /**
+     * 把选中的每个文件夹都扫一遍，按 uri 去重后合并成一份。
+     * 从「目录」进来（rewash）就是新的一组随机内容，铺完直接重洗。
+     */
+    private fun scanScopes(rewash: Boolean = true) {
+        val scopes = folderScopes.toList()
+        if (scopes.isEmpty()) {
+            toast("还没选目录：先点「目录」加一个")
+            return
         }
-    }
-
-    /** 记住的范围必须还在这次选的根目录底下，换了目录就作废 */
-    private fun scopeBelongsTo(root: Uri, scope: Uri): Boolean {
-        if (root.authority != scope.authority) return false
-        val rootId = runCatching { DocumentsContract.getTreeDocumentId(root) }.getOrNull()
-            ?: return false
-        val scopeId = runCatching { DocumentsContract.getDocumentId(scope) }.getOrNull()
-            ?: return false
-        return scopeId.startsWith(rootId)
-    }
-
-    private fun showScopePicker(root: Uri, dirs: List<Pair<String, Uri>>) {
-        val names = ArrayList<String>(dirs.size + 1)
-        names.add("全部（含所有子目录）")
-        dirs.forEach { names.add(it.first) }
-
-        AlertDialog.Builder(this)
-            .setTitle("先选个范围（${dirs.size} 个子目录）")
-            .setItems(names.toTypedArray()) { _, which ->
-                val scope = if (which == 0) root else dirs[which - 1].second
-                Settings.setFolderScope(this, scope.toString())
-                scanTree(scope)
-            }
-            .setNegativeButton("全部") { _, _ -> scanTree(root) }
-            .setCancelable(false)
-            .show()
-    }
-
-    private fun scanTree(scope: Uri) {
-        showHint("正在扫描…")
+        showHint(if (scopes.size == 1) "正在扫描文件夹…" else "正在扫描 ${scopes.size} 个文件夹…")
         lifecycleScope.launch {
             val files = withContext(Dispatchers.IO) {
-                VideoRepo.listMixedFromTree(this@MainActivity, scope)
+                val seen = HashSet<String>()
+                val merged = ArrayList<VideoRepo.TreeEntry>()
+                scopes.forEach { scope ->
+                    VideoRepo.listMixedFromTree(this@MainActivity, scope).forEach { entry ->
+                        if (seen.add(entry.uri.toString())) merged.add(entry)
+                    }
+                }
+                merged
             }
             // 视频、图片各一条，最后按文件名混排——图片就是一张一个个体
             val videos = files.filter { it.mime.startsWith("video/") }
@@ -2711,14 +2804,20 @@ class MainActivity : ComponentActivity() {
                 .map { FeedItem.Photo(it.uri) }
             val items = (videos + photos)
                 .sortedWith { a, b -> VideoRepo.nameCompare(a.displayName, b.displayName) }
-            // 点「目录」进来的：这批就是新的一组随机内容，铺完直接重洗
-            if (scanIntoPool) {
+            if (rewash && scanIntoPool) {
                 scanIntoPool = false
                 if (files.isNotEmpty()) {
                     adoptPoolFromUris(files.map { it.uri.toString() }, replace = true)
                 }
             }
-            applyList(items, "这个目录里没找到视频或图片", 0, rawSource = true)
+            source = Source.FOLDER
+            setTabHighlight()
+            // 开机自动扫：授权失效/文件夹被删时会扫出空，这时别停在一片黑，退回池子
+            if (items.isEmpty() && !rewash && poolMode) {
+                applyPoolNow()
+                return@launch
+            }
+            applyList(items, "这些文件夹里没找到视频或图片", 0, rawSource = true)
         }
     }
 
@@ -2799,6 +2898,10 @@ class MainActivity : ComponentActivity() {
 
     /** 每条现在能不能打开，面板上打勾还是划掉用；结果缓存，别每次点都重新探 */
     private val poolAlive = HashMap<String, Boolean>()
+
+    /** 池面板缩略图：两个线程够用，LruCache 按 uri 存，来回滚不重复解码 */
+    private val poolThumbPool = Executors.newFixedThreadPool(2)
+    private val poolThumbs = LruCache<String, Bitmap>(64)
 
     private fun probePool(uris: List<String>) {
         uris.forEach { u ->
@@ -3136,50 +3239,93 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * 「池」面板：每条都带一张小预览图——光看文件名根本认不出是哪个片子。
+     * 视频取一帧，图片直接缩略；解码放后台线程，结果进 LruCache，来回滚不重复解。
+     */
     private fun showPoolPanel() {
         val all = loadPool()
         val excluded = loadExcluded()
         val dead = all.count { poolAlive[it] == false }
-        val names = ArrayList<CharSequence>()
+
+        val rows = ArrayList<PoolRow>()
         // 前两项是固定入口：备份 / 恢复、直链播放；下面才是池子里的内容
-        names.add("⇩ 备份 / 恢复配置（重装、换手机用）")
-        names.add("🔗 直链播放（每行一个 mp4 / m3u8，写进池子）")
+        rows.add(PoolRow(null, "⇩ 备份 / 恢复配置（重装、换手机用）", header = true))
+        rows.add(PoolRow(null, "🔗 直链播放（每行一个 mp4 / m3u8，写进池子）", header = true))
         if (all.isEmpty()) {
-            names.add("（池子是空的，点下面「加内容」）")
+            rows.add(PoolRow(null, "（池子是空的，点下面「加内容」）", dim = true))
         }
         all.forEach { u ->
             val base = poolItemOf(u).displayName
             val bad = poolAlive[u] == false
+            val off = u in excluded
             val text = when {
                 bad -> "✕ $base （打不开）"
-                u in excluded -> "⏸ $base （暂时不播）"
+                off -> "⏸ $base （暂时不播）"
                 else -> "✓ $base"
             }
             val span = SpannableString(text)
-            if (bad || u in excluded) {
+            if (bad || off) {
                 // 打不开的和暂时不播的都划一道，一眼能分开
                 span.setSpan(
                     StrikethroughSpan(), 0, span.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
                 )
             }
-            names.add(span)
+            rows.add(PoolRow(u, span, dim = bad || off))
+        }
+
+        val list = ListView(this).apply {
+            divider = null
+            dividerHeight = 0
+            setBackgroundColor(0x00000000)
+        }
+        list.adapter = object : BaseAdapter() {
+            override fun getCount(): Int = rows.size
+            override fun getItem(position: Int): Any = rows[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+            override fun isEnabled(position: Int): Boolean = true
+
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val row = rows[position]
+                val view = convertView ?: buildPoolRow()
+                val holder = view.tag as PoolRowHolder
+                holder.text.text = row.title
+                holder.text.alpha = if (row.dim) 0.55f else 1f
+                holder.text.setTextColor(
+                    if (row.header) 0xFFFFD25E.toInt() else 0xE6FFFFFF.toInt()
+                )
+                if (row.uri == null) {
+                    holder.thumb.visibility = View.GONE
+                } else {
+                    holder.thumb.visibility = View.VISIBLE
+                    loadPoolThumb(row.uri, holder.thumb)
+                }
+                return view
+            }
+        }
+        list.setOnItemClickListener { _, _, which, _ ->
+            val row = rows.getOrNull(which) ?: return@setOnItemClickListener
+            val uri = row.uri
+            when {
+                row.header && which == 0 -> showBackupDialog()
+                row.header && which == 1 -> showLinkDialog()
+                uri != null -> showPoolEntryMenu(uri)
+            }
+        }
+
+        val wrapper = FrameLayout(this).apply {
+            setPadding(dp(4), dp(4), dp(4), 0)
+            addView(
+                list,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    dp(380)
+                )
+            )
         }
         AlertDialog.Builder(this)
             .setTitle("随机池 · 可播 ${all.size - excluded.size - dead} / 共 ${all.size} 条")
-            .setItems(names.toTypedArray()) { _, which ->
-                when (which) {
-                    0 -> {
-                        showBackupDialog()
-                        return@setItems
-                    }
-                    1 -> {
-                        showLinkDialog()
-                        return@setItems
-                    }
-                }
-                val uriStr = all.getOrNull(which - 2) ?: return@setItems
-                showPoolEntryMenu(uriStr)
-            }
+            .setView(wrapper)
             .setPositiveButton("加内容") { _, _ ->
                 runCatching { pickPoolFiles.launch(arrayOf("video/*", "image/*")) }
                     .onFailure { toast("这个手机上找不到能选文件的应用") }
@@ -3187,6 +3333,114 @@ class MainActivity : ComponentActivity() {
             .setNeutralButton("现在就重洗") { _, _ -> applyPoolNow() }
             .setNegativeButton("关闭", null)
             .show()
+    }
+
+    /** 池面板里的一行：uri 为空时是固定入口或提示 */
+    private class PoolRow(
+        val uri: String?,
+        val title: CharSequence,
+        val dim: Boolean = false,
+        val header: Boolean = false
+    )
+
+    private class PoolRowHolder(val thumb: ImageView, val text: TextView)
+
+    private fun buildPoolRow(): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+        }
+        val thumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(0x1FFFFFFF)
+            visibility = View.GONE
+        }
+        row.addView(thumb, LinearLayout.LayoutParams(dp(56), dp(36)))
+        val text = TextView(this).apply {
+            textSize = 14f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            setTextColor(0xE6FFFFFF.toInt())
+        }
+        val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        lp.setMargins(dp(10), 0, 0, 0)
+        row.addView(text, lp)
+        row.tag = PoolRowHolder(thumb, text)
+        return row
+    }
+
+    /** 池面板的缩略图：先用缓存，没有就后台解一张 */
+    private fun loadPoolThumb(uriStr: String, target: ImageView) {
+        target.tag = uriStr
+        val cached = poolThumbs.get(uriStr)
+        if (cached != null) {
+            target.setImageBitmap(cached)
+            return
+        }
+        target.setImageDrawable(null)
+        poolThumbPool.execute {
+            val bmp = runCatching { buildPoolThumb(uriStr) }.getOrNull()
+            if (bmp != null) poolThumbs.put(uriStr, bmp)
+            runOnUiThread {
+                if (target.tag == uriStr) target.setImageBitmap(bmp)
+            }
+        }
+    }
+
+    private fun buildPoolThumb(uriStr: String): Bitmap? {
+        if (uriStr.startsWith("http")) return null
+        val uri = Uri.parse(uriStr)
+        val mime = runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty()
+        val lower = uriStr.lowercase()
+        val image = mime.startsWith("image/") ||
+            (mime.isEmpty() && IMAGE_SUFFIX.any { lower.endsWith(it) })
+        return if (image) decodeImageThumb(uri) else videoFrameThumb(uri)
+    }
+
+    private fun decodeImageThumb(uri: Uri): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching {
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        }
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w <= 0 || h <= 0) return null
+        var sample = 1
+        while (w / sample > 240 && h / sample > 160) sample *= 2
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val raw = runCatching {
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+        }.getOrNull() ?: return null
+        return scaleToThumb(raw)
+    }
+
+    private fun videoFrameThumb(uri: Uri): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(this, uri)
+            val frame = retriever.getFrameAtTime(
+                1_000_000L,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+            ) ?: retriever.frameAtTime
+            frame?.let { scaleToThumb(it) }
+        } catch (t: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    /** 缩到能盖住 56×36dp 的尺寸，剩下的交给 CENTER_CROP 裁 */
+    private fun scaleToThumb(src: Bitmap): Bitmap {
+        val tw = dp(56)
+        val th = dp(36)
+        val ratio = maxOf(tw.toFloat() / src.width, th.toFloat() / src.height)
+        val w = (src.width * ratio).toInt().coerceAtLeast(1)
+        val h = (src.height * ratio).toInt().coerceAtLeast(1)
+        val out = Bitmap.createScaledBitmap(src, w, h, true)
+        if (out !== src) src.recycle()
+        return out
     }
 
     /** 点池子里某一条：移出 / 暂时不播 / 重新检查 */

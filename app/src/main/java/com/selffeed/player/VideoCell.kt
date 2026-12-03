@@ -3,6 +3,7 @@ package com.selffeed.player
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.os.SystemClock
 import android.view.Gravity
@@ -38,9 +39,12 @@ class VideoCell(context: Context) : FrameLayout(context) {
     private val progressLine = ProgressLine(context)
     private val timeBubble = TextView(context)
     private val thumbView = ImageView(context)
-    private val pauseIcon = ImageView(context)
+    private val pauseBadge = TextView(context)
     private val menuButton = TextView(context)
     private val adjustHud = AdjustHud(context)
+
+    /** 给 Activity 弹 PopupMenu 当锚点：菜单贴着右上角这个 ⋯ 出，不铺满整屏 */
+    val menuAnchor: android.view.View get() = menuButton
 
     /** 多格时每格自己的「上一条」：格内顺序/随机走后想看回上一个 */
     private val prevButton = TextView(context)
@@ -144,19 +148,19 @@ class VideoCell(context: Context) : FrameLayout(context) {
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            updatePauseIcon()
+            updatePauseState()
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            updatePauseIcon()
+            updatePauseState()
         }
     }
 
     /** 只有「已经能播但没在播」才显示暂停图标，缓冲/加载中不显示 */
-    private fun updatePauseIcon() {
+    private fun updatePauseState() {
         val p = player
         val paused = p != null && p.playbackState == Player.STATE_READY && !p.isPlaying
-        pauseIcon.visibility = if (paused) VISIBLE else GONE
+        pauseBadge.visibility = if (paused) VISIBLE else GONE
     }
 
     /**
@@ -184,7 +188,7 @@ class VideoCell(context: Context) : FrameLayout(context) {
             label.text = ""
             progressLine.visibility = if (value == null) GONE else VISIBLE
             progressLine.setProgress(0f)
-            updatePauseIcon()
+            updatePauseState()
         }
 
     /**
@@ -302,10 +306,25 @@ class VideoCell(context: Context) : FrameLayout(context) {
         thumbParams.setMargins(0, 0, 0, dp(50))
         addView(thumbView, thumbParams)
 
-        // 暂停时盖在画面中央的图标，点了能看见自己按了什么
-        pauseIcon.setImageResource(R.drawable.ic_pause)
-        pauseIcon.visibility = GONE
-        addView(pauseIcon, LayoutParams(dp(56), dp(56), Gravity.CENTER))
+        // 暂停状态放最上面，不在画面中央压图标：
+        // 顶部中间一颗小胶囊「暂停」，半透明黑底，不挡脸也不挡字幕。
+        pauseBadge.text = "暂停"
+        pauseBadge.setTextColor(0xE6FFFFFF.toInt())
+        pauseBadge.textSize = 10f
+        pauseBadge.gravity = Gravity.CENTER
+        pauseBadge.setPadding(dp(9), dp(3), dp(9), dp(3))
+        pauseBadge.background = GradientDrawable().apply {
+            cornerRadius = dp(9).toFloat()
+            setColor(0x66000000)
+        }
+        pauseBadge.visibility = GONE
+        val pauseParams = LayoutParams(
+            LayoutParams.WRAP_CONTENT,
+            LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        )
+        pauseParams.setMargins(0, dp(8), 0, 0)
+        addView(pauseBadge, pauseParams)
 
         // 菜单入口：长按被倍速占了，改用一个左上角小圆点
         menuButton.text = "⋯"
@@ -479,6 +498,10 @@ class VideoCell(context: Context) : FrameLayout(context) {
     fun setCompactActions(compact: Boolean) {
         heartButton.visibility = if (compact) GONE else VISIBLE
         modeButton.visibility = if (compact) GONE else VISIBLE
+        // 四宫格格子只有半屏宽，顶部「暂停」胶囊也做小一档
+        pauseBadge.textSize = if (compact) 9f else 10f
+        val side = if (compact) dp(7) else dp(9)
+        pauseBadge.setPadding(side, dp(2), side, dp(2))
     }
 
 
@@ -836,7 +859,7 @@ class VideoCell(context: Context) : FrameLayout(context) {
         // 图片是画在窗口层、盖在 Surface 上面的，Surface 留着也看不到。
         imageView.visibility = VISIBLE
         progressLine.visibility = VISIBLE
-        pauseIcon.visibility = GONE
+        pauseBadge.visibility = GONE
         label.text = ""
         showPhotoFrame()
         removeCallbacks(photoTicker)
@@ -861,7 +884,7 @@ class VideoCell(context: Context) : FrameLayout(context) {
     fun togglePhotoPause() {
         if (photo == null) return
         photoPaused = !photoPaused
-        pauseIcon.visibility = if (photoPaused) VISIBLE else GONE
+        pauseBadge.visibility = if (photoPaused) VISIBLE else GONE
         if (!photoPaused) photoFrameStart = SystemClock.uptimeMillis()
     }
 
@@ -870,14 +893,14 @@ class VideoCell(context: Context) : FrameLayout(context) {
         if (photo == null) return
         photoWantResume = !photoPaused
         photoPaused = true
-        pauseIcon.visibility = VISIBLE
+        pauseBadge.visibility = VISIBLE
     }
 
     fun resumePhoto() {
         if (photo == null || !photoWantResume) return
         photoWantResume = false
         photoPaused = false
-        pauseIcon.visibility = GONE
+        pauseBadge.visibility = GONE
         photoFrameStart = SystemClock.uptimeMillis()
     }
 
