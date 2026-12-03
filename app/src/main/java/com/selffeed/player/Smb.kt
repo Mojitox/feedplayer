@@ -22,6 +22,9 @@ import java.util.Properties
  * 图片、缩略图各自按需开流，所以跟本地目录一样进池、进收藏、记进度。
  *
  * 地址形如 smb://192.168.1.2:445/Media/Movies/a.mp4，端口默认 445 时省略。
+ *
+ * 只读约束：这里只允许 list / length / openInputStream / openRandom("r") 这类读操作，
+ * 不提供 delete、rename、mkdir、getOutputStream，App 不会删除、改名或上传 NAS 文件。
  */
 object Smb {
 

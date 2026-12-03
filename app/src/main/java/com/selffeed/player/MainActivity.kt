@@ -2339,7 +2339,7 @@ class MainActivity : ComponentActivity() {
                     val server = servers[which - 1]
                     AlertDialog.Builder(this)
                         .setTitle("${server.host} / ${server.share}")
-                        .setItems(arrayOf("浏览里面的文件夹", "把共享根加进目录", "删除这个位置")) { _, pick ->
+                        .setItems(arrayOf("浏览里面的文件夹", "把共享根加进目录", "从手机移除这个位置")) { _, pick ->
                             when (pick) {
                                 0 -> browseSmb(server.root)
                                 1 -> addSmbScope(server.root)
@@ -2381,6 +2381,14 @@ class MainActivity : ComponentActivity() {
         val shareView = addField("共享名：如 Media（NAS 上共享文件夹的名字）", seed?.share ?: "")
         val userView = addField("用户名（可空，访客留空）", seed?.user ?: "")
         val passView = addField("密码（只存本机）", seed?.password ?: "", password = true)
+        box.addView(
+            TextView(this).apply {
+                text = "只读访问：只读取共享里的文件，不会删除、改名或上传；想彻底限制，建议在 NAS 上给这个账号只读权限。"
+                textSize = 11f
+                setTextColor(0xFF8E8E96.toInt())
+                setPadding(0, dp(8), 0, 0)
+            }
+        )
 
         val dialog = AlertDialog.Builder(this)
             .setTitle(if (existing == null) "新增网络位置" else "修改网络位置")
@@ -2423,11 +2431,11 @@ class MainActivity : ComponentActivity() {
 
     private fun confirmRemoveSmb(server: Smb.Server) {
         AlertDialog.Builder(this)
-            .setTitle("删除这个网络位置？")
+            .setTitle("从手机移除这个网络位置？")
             .setMessage("只删手机里记的地址和密码，NAS 上的文件不动。")
-            .setPositiveButton("删除") { _, _ ->
+            .setPositiveButton("移除") { _, _ ->
                 Smb.removeServer(this, server)
-                toast("已删除")
+                toast("已从手机移除")
             }
             .setNegativeButton("取消", null)
             .show()
