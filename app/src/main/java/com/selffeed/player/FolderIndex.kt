@@ -58,6 +58,10 @@ object FolderIndex {
     fun labelOf(uri: Uri): String {
         val scheme = uri.scheme ?: ""
         if (scheme.startsWith("http")) return "网络"
+        if (scheme == "smb") {
+            val dir = uri.pathSegments.drop(1).dropLast(1).joinToString("/")
+            return if (dir.isBlank()) "SMB · 根目录" else "SMB · $dir"
+        }
 
         val seg = runCatching { Uri.decode(uri.lastPathSegment ?: "") }.getOrDefault("")
 

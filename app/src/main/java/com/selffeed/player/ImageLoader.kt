@@ -46,7 +46,7 @@ object ImageLoader {
     private fun decode(context: Context, uri: Uri, targetWidth: Int): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         runCatching {
-            context.contentResolver.openInputStream(uri)?.use {
+            open(context, uri)?.use {
                 BitmapFactory.decodeStream(it, null, bounds)
             }
         }
@@ -61,9 +61,17 @@ object ImageLoader {
             inPreferredConfig = Bitmap.Config.RGB_565
         }
         return runCatching {
-            context.contentResolver.openInputStream(uri)?.use {
+            open(context, uri)?.use {
                 BitmapFactory.decodeStream(it, null, options)
             }
         }.getOrNull()
     }
+
+    /** SMB 走 jcifs 的流，其余（file / content / 直链）还是系统那一套 */
+    private fun open(context: Context, uri: Uri): java.io.InputStream? =
+        if (uri.scheme == "smb") {
+            runCatching { Smb.openStream(context, uri) }.getOrNull()
+        } else {
+            context.contentResolver.openInputStream(uri)
+        }
 }

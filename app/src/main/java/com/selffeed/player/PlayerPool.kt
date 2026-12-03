@@ -8,7 +8,10 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 
 
 /**
@@ -31,8 +34,16 @@ class PlayerPool(private val context: Context) {
     /** 某一路打不开时回调（格子下标 + 那条 uri），随机池靠它把坏文件剔掉 */
     var onBroken: ((Int, Uri?) -> Unit)? = null
 
+    /** SMB 走自己的数据源，其余协议仍然交给 DefaultDataSource */
+    private val dataSourceFactory: DataSource.Factory =
+        DefaultDataSource.Factory(context, DataSource.Factory { SmbDataSource(context) })
+    private val mediaSourceFactory: DefaultMediaSourceFactory =
+        DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory)
+
     private val players: List<ExoPlayer> = List(MAX_PLAYERS) { index ->
-        ExoPlayer.Builder(context).build().apply {
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .build().apply {
             // 四路播放器不各自抢音频焦点，统一由 MainActivity 申请一次；
             // 否则任意一格开播都会把另外三格的焦点抢掉。
             setAudioAttributes(
@@ -175,6 +186,8 @@ class PlayerPool(private val context: Context) {
         player.pause()
         cell.player = null
         cellPlaying[index] = null
+        // 图片拉不下来（SMB 断开 / 坏图）也交给外面：网络列表会自动跳下一条
+        cell.onPhotoBroken = { brokenUri -> onBroken?.invoke(index, brokenUri) }
         cell.showPhoto(item)
         cell.onPhotoFinished = {
             if (modeAt(index) == MODE_LOOP) {

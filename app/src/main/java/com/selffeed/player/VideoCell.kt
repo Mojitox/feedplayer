@@ -5,14 +5,18 @@ import android.app.Activity
 import android.content.Context
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
+import android.net.Uri
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.TextureView
+import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -34,13 +38,21 @@ import kotlin.math.roundToInt
 class VideoCell(context: Context) : FrameLayout(context) {
 
     private val surfaceView = GlVideoView(context)
+    private val textureView = TextureView(context)
     private val imageView = ImageView(context)
     private val label = TextView(context)
     private val progressLine = ProgressLine(context)
     private val timeBubble = TextView(context)
     private val thumbView = ImageView(context)
     private val pauseBadge = TextView(context)
+    private val loadingBadge = TextView(context)
     private val menuButton = TextView(context)
+
+    /** 这一格画面是否转了 90°（只转内容，按钮始终是正的） */
+    private var rotated = false
+
+    /** 图片自己的宽高比，转屏时按它算显示尺寸 */
+    private var photoAspect = 0f
     private val adjustHud = AdjustHud(context)
 
     /** 给 Activity 弹 PopupMenu 当锚点：菜单贴着右上角这个 ⋯ 出，不铺满整屏 */
@@ -59,6 +71,7 @@ class VideoCell(context: Context) : FrameLayout(context) {
     private val cellBar = LinearLayout(context)
     private val listButton = TextView(context)
     private val heartButton = TextView(context)
+    private val rotateButton = TextView(context)
     private val soundButton = TextView(context)
     private val modeButton = TextView(context)
 
@@ -108,6 +121,9 @@ class VideoCell(context: Context) : FrameLayout(context) {
     /** 这张图停留结束（不是循环）时通知外面：该换下一条了 */
     var onPhotoFinished: (() -> Unit)? = null
 
+    /** 这张图打不开（SMB 断了 / 文件坏了）时通知外面，网络列表好跳下一条 */
+    var onPhotoBroken: ((Uri) -> Unit)? = null
+
     // 拖动预览缩略图
     private var thumbFetcher: ThumbFetcher? = null
     private var thumbRequestMs = Long.MIN_VALUE
@@ -116,6 +132,7 @@ class VideoCell(context: Context) : FrameLayout(context) {
     var onTap: (() -> Unit)? = null
     var onDoubleTap: (() -> Unit)? = null
     var onMenuClick: (() -> Unit)? = null
+    var onRotateClick: (() -> Unit)? = null
 
     private val longPressRunnable = Runnable {
         // 长按 = 按住 2 倍速（松手回到原速）。图片格没有播放器，长按不做事。
@@ -123,6 +140,22 @@ class VideoCell(context: Context) : FrameLayout(context) {
         longPressed = true
         savedSpeed = p.playbackParameters.speed
         p.setPlaybackParameters(PlaybackParameters(2f))
+    }
+
+    /** 慢半拍再显示「连接中…」：本地视频一眨眼就出画，别让提示闪一下 */
+    private val showLoadingRunnable = Runnable {
+        if (player != null && photo == null) loadingBadge.visibility = VISIBLE
+    }
+
+    private fun scheduleLoading() {
+        removeCallbacks(showLoadingRunnable)
+        loadingBadge.visibility = GONE
+        postDelayed(showLoadingRunnable, 300L)
+    }
+
+    private fun hideLoading() {
+        removeCallbacks(showLoadingRunnable)
+        loadingBadge.visibility = GONE
     }
 
     private val ticker = object : Runnable {
@@ -144,7 +177,17 @@ class VideoCell(context: Context) : FrameLayout(context) {
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            hideLoading()
             label.text = "解码失败 ${error.errorCodeName}"
+        }
+
+        /** 第一帧真的画出来了才收起「连接中…」，READY 但还没出画时继续留着 */
+        override fun onRenderedFirstFrame() {
+            hideLoading()
+        }
+
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (mediaItem != null && photo == null) scheduleLoading() else hideLoading()
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -188,6 +231,8 @@ class VideoCell(context: Context) : FrameLayout(context) {
             label.text = ""
             progressLine.visibility = if (value == null) GONE else VISIBLE
             progressLine.setProgress(0f)
+            // 新挂上的播放器通常还在连 SMB / 解码，慢 300ms 再给「连接中…」，首帧到了立刻收
+            if (value != null) scheduleLoading() else hideLoading()
             updatePauseState()
         }
 
@@ -206,8 +251,17 @@ class VideoCell(context: Context) : FrameLayout(context) {
 
     /** 把当前应该用的输出面挂到播放器上 */
     private fun attachVideoSurface(p: ExoPlayer) {
-        val glSurface = surfaceView.videoSurface
         p.clearVideoSurface()
+        if (rotated) {
+            // 转 90°：SurfaceView 在部分机型上转不干净，改走 TextureView
+            surfaceView.visibility = GONE
+            textureView.visibility = VISIBLE
+            p.setVideoTextureView(textureView)
+            return
+        }
+        textureView.visibility = GONE
+        if (photo == null) surfaceView.visibility = VISIBLE
+        val glSurface = surfaceView.videoSurface
         if (sharpen && glSurface != null) {
             p.setVideoSurface(glSurface)
         } else if (surfaceView.holder.surface?.isValid == true) {
@@ -215,12 +269,33 @@ class VideoCell(context: Context) : FrameLayout(context) {
         }
     }
 
+    /** 只转这一格的画面：视频换到 TextureView，图片直接转 ImageView */
+    fun setRotated(on: Boolean) {
+        if (rotated == on) {
+            updateRotateButton()
+            return
+        }
+        rotated = on
+        if (on) {
+            if (photo != null) surfaceView.visibility = GONE
+        } else {
+            surfaceView.visibility = VISIBLE
+        }
+        player?.let { attachVideoSurface(it) }
+        updateRotateButton()
+        requestLayout()
+    }
+
+    private fun updateRotateButton() {
+        rotateButton.setTextColor(if (rotated) 0xFFFFD25E.toInt() else 0xE6FFFFFF.toInt())
+    }
+
     /** 铺满还是留黑，由外面统一切换 */
     fun setFillMode(fillScreen: Boolean) {
         if (fill == fillScreen) return
         fill = fillScreen
         val p = player
-        if (p != null && !sharpen) {
+        if (p != null && !sharpen && !rotated) {
             applyScalingMode(p)
             // 有些机型要重新挂一次 Surface 才会按新的缩放模式出画
             if (surfaceView.holder.surface?.isValid == true) {
@@ -251,6 +326,15 @@ class VideoCell(context: Context) : FrameLayout(context) {
 
         addView(
             surfaceView,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+        )
+
+        // 转 90° 时视频改走 TextureView：SurfaceView 直接转会在部分机型上裁切/黑边
+        textureView.isOpaque = true
+        textureView.setBackgroundColor(0xFF0A0A0A.toInt())
+        textureView.visibility = GONE
+        addView(
+            textureView,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         )
 
@@ -325,6 +409,22 @@ class VideoCell(context: Context) : FrameLayout(context) {
         )
         pauseParams.setMargins(0, dp(8), 0, 0)
         addView(pauseBadge, pauseParams)
+
+        // 首帧之前浮一句「连接中…」：SMB 开流、解码都要等，别让格子纯黑着
+        loadingBadge.text = "连接中…"
+        loadingBadge.setTextColor(0xCCFFFFFF.toInt())
+        loadingBadge.textSize = 11f
+        loadingBadge.gravity = Gravity.CENTER
+        loadingBadge.setPadding(dp(10), dp(4), dp(10), dp(4))
+        loadingBadge.background = GradientDrawable().apply {
+            cornerRadius = dp(10).toFloat()
+            setColor(0x66000000)
+        }
+        loadingBadge.visibility = GONE
+        addView(
+            loadingBadge,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+        )
 
         // 菜单入口：长按被倍速占了，改用一个左上角小圆点
         menuButton.text = "⋯"
@@ -407,6 +507,18 @@ class VideoCell(context: Context) : FrameLayout(context) {
         heartParams.setMargins(0, dp(6), 0, 0)
         cellBar.addView(heartButton, heartParams)
 
+        // 旋转：只转这一格的画面，按钮本身始终是正的
+        rotateButton.text = "⟳"
+        rotateButton.textSize = 16f
+        rotateButton.setTextColor(0xE6FFFFFF.toInt())
+        rotateButton.gravity = Gravity.CENTER
+        rotateButton.background = resources.getDrawable(R.drawable.bg_circle, null)
+        rotateButton.isClickable = true
+        rotateButton.setOnClickListener { onRotateClick?.invoke() }
+        val rotateParams = LinearLayout.LayoutParams(dp(30), dp(30))
+        rotateParams.setMargins(0, dp(6), 0, 0)
+        cellBar.addView(rotateButton, rotateParams)
+
         // ♥ 下面这一颗：这一格的声音开关（多格默认静音，点这里开）
         soundButton.text = "静"
         soundButton.textSize = 11f
@@ -449,12 +561,13 @@ class VideoCell(context: Context) : FrameLayout(context) {
         // GL 通路建好之后才拿得到接收面，这时把播放器改挂过去
         surfaceView.onGlReady = {
             val p = player
-            if (p != null && sharpen) attachVideoSurface(p)
+            if (p != null && sharpen && !rotated) attachVideoSurface(p)
         }
         // Surface 建好 / 销毁由 GlVideoView 统一通知，保证先让播放器松手再释放 GL 资源
         surfaceView.onSurfaceEvent = { created ->
             val p = player
-            if (p != null) {
+            // 转 90° 时走 TextureView，Surface 的生死与播放器无关
+            if (p != null && !rotated) {
                 if (created) {
                     applyScalingMode(p)
                     attachVideoSurface(p)
@@ -474,6 +587,8 @@ class VideoCell(context: Context) : FrameLayout(context) {
     override fun onDetachedFromWindow() {
         removeCallbacks(ticker)
         removeCallbacks(longPressRunnable)
+        removeCallbacks(showLoadingRunnable)
+        loadingBadge.visibility = GONE
         timeBubble.visibility = GONE
         thumbView.visibility = GONE
         thumbFetcher?.release()
@@ -497,6 +612,7 @@ class VideoCell(context: Context) : FrameLayout(context) {
      */
     fun setCompactActions(compact: Boolean) {
         heartButton.visibility = if (compact) GONE else VISIBLE
+        rotateButton.visibility = if (compact) GONE else VISIBLE
         modeButton.visibility = if (compact) GONE else VISIBLE
         // 四宫格格子只有半屏宽，顶部「暂停」胶囊也做小一档
         pauseBadge.textSize = if (compact) 9f else 10f
@@ -813,12 +929,53 @@ class VideoCell(context: Context) : FrameLayout(context) {
         }
     }
 
-    /** 画面怎么摆：铺满就整格接管，完整显示则按原始比例居中 */
+    /** 画面怎么摆：铺满就整格接管，完整显示则按原始比例居中；转 90° 时按旋转后的比例重算 */
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
         val w = right - left
         val h = bottom - top
         if (w <= 0 || h <= 0) return
+        val aspectNow = if (photo != null) photoAspect else aspect
+        if (rotated) {
+            // 转 90° 后画面的宽高比是 1/aspect；先在“未转”的坐标里按这个比例摆好，再整体转
+            var dw: Int
+            var dh: Int
+            if (aspectNow > 0f) {
+                val r = 1f / aspectNow
+                val cellAspect = w.toFloat() / h
+                if (fill) {
+                    if (r > cellAspect) {
+                        dh = h
+                        dw = (h * r).toInt()
+                    } else {
+                        dw = w
+                        dh = (w / r).toInt()
+                    }
+                } else {
+                    if (r > cellAspect) {
+                        dw = w
+                        dh = (w / r).toInt()
+                    } else {
+                        dh = h
+                        dw = (h * r).toInt()
+                    }
+                }
+            } else {
+                dw = h
+                dh = w
+            }
+            val preW = dh.coerceAtLeast(1)
+            val preH = dw.coerceAtLeast(1)
+            layoutRotated(surfaceView, w, h, preW, preH)
+            layoutRotated(textureView, w, h, preW, preH)
+            layoutRotated(imageView, w, h, preW, preH)
+            return
+        }
+        surfaceView.rotation = 0f
+        textureView.rotation = 0f
+        imageView.rotation = 0f
+        textureView.layout(0, 0, w, h)
+        imageView.layout(0, 0, w, h)
         // 走 GL 时 Surface 永远铺满整格，铺满/留黑交给 shader 那边算
         if (sharpen) {
             surfaceView.layout(0, 0, w, h)
@@ -840,6 +997,14 @@ class VideoCell(context: Context) : FrameLayout(context) {
         surfaceView.layout(l, t, l + vw, t + vh)
     }
 
+    /** 旋转后的画面：按“未转”的宽高摆一个框，再把框转 90°，视觉上正好落回格子里 */
+    private fun layoutRotated(view: View, w: Int, h: Int, preW: Int, preH: Int) {
+        val l = (w - preW) / 2
+        val t = (h - preH) / 2
+        view.layout(l, t, l + preW, t + preH)
+        view.rotation = 90f
+    }
+
     fun showLabel(text: String) {
         label.text = text
     }
@@ -857,6 +1022,10 @@ class VideoCell(context: Context) : FrameLayout(context) {
         // Surface 故意留着不隐藏：SurfaceView 一隐藏系统就销毁它的 Surface，
         // 下次这格再播视频要等 surfaceCreated 才能出画，中间会黑一下。
         // 图片是画在窗口层、盖在 Surface 上面的，Surface 留着也看不到。
+        // 转 90° 时图片框不再铺满整格，留着旧视频会从黑边里露出来，这时才藏 Surface。
+        textureView.visibility = GONE
+        if (rotated) surfaceView.visibility = GONE
+        photoAspect = 0f
         imageView.visibility = VISIBLE
         progressLine.visibility = VISIBLE
         pauseBadge.visibility = GONE
@@ -868,6 +1037,10 @@ class VideoCell(context: Context) : FrameLayout(context) {
 
     fun clearPhoto() {
         onPhotoFinished = null
+        onPhotoBroken = null
+        photoAspect = 0f
+        if (!rotated) surfaceView.visibility = VISIBLE
+        textureView.visibility = GONE
         if (photo == null && imageView.visibility == GONE) return
         photo = null
         photoPaused = false
@@ -875,7 +1048,7 @@ class VideoCell(context: Context) : FrameLayout(context) {
         imageView.animate().cancel()
         imageView.setImageDrawable(null)
         imageView.visibility = GONE
-        surfaceView.visibility = VISIBLE
+        if (!rotated) surfaceView.visibility = VISIBLE
         label.text = ""
         progressLine.setProgress(0f)
     }
@@ -921,6 +1094,13 @@ class VideoCell(context: Context) : FrameLayout(context) {
         ImageLoader.load(context, item.uri, targetWidth) { bitmap ->
             // 已经换片/换过了就别再塞旧图
             if (photo !== item) return@load
+            if (bitmap == null) {
+                // SMB 断开 / 文件坏了：让外面决定跳下一条还是提示
+                onPhotoBroken?.invoke(item.uri)
+                return@load
+            }
+            photoAspect = bitmap.width.toFloat() / bitmap.height.coerceAtLeast(1)
+            requestLayout()
             imageView.alpha = 0f
             imageView.setImageBitmap(bitmap)
             imageView.animate().alpha(1f).setDuration(180L).start()

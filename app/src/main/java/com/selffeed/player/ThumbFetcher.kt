@@ -24,6 +24,7 @@ class ThumbFetcher(
     private val executor = EXECUTOR
 
     private var retriever: MediaMetadataRetriever? = null
+    private var smbSource: SmbMediaDataSource? = null
     private var uriKey: String? = null
     private var lastRequestMs = Long.MIN_VALUE
 
@@ -67,9 +68,18 @@ class ThumbFetcher(
         if (retriever != null && uriKey == key) return retriever
         releaseNow()
         val r = MediaMetadataRetriever()
-        val ok = runCatching { r.setDataSource(context, Uri.parse(key)) }.isSuccess
+        val uri = Uri.parse(key)
+        val ok = runCatching {
+            if (uri.scheme == "smb") {
+                SmbMediaDataSource(context, uri).also { smbSource = it }.let { r.setDataSource(it) }
+            } else {
+                r.setDataSource(context, uri)
+            }
+        }.isSuccess
         if (!ok) {
             runCatching { r.release() }
+            runCatching { smbSource?.close() }
+            smbSource = null
             return null
         }
         retriever = r
@@ -87,11 +97,14 @@ class ThumbFetcher(
     }
 
     private fun releaseNow() {
-        val r = retriever ?: return
+        val r = retriever
+        if (r == null && smbSource == null) return
         retriever = null
         uriKey = null
         lastRequestMs = Long.MIN_VALUE
-        runCatching { r.release() }
+        runCatching { r?.release() }
+        runCatching { smbSource?.close() }
+        smbSource = null
     }
 
     companion object {

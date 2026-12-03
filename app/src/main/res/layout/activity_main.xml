@@ -63,6 +63,21 @@
             android:text="0"
             android:textColor="#FFFFFFFF"
             android:textSize="11sp" />
+
+        <!-- 只转当前这一格的画面，单列时不用去格子角落找 -->
+        <TextView
+            android:id="@+id/btnRotate"
+            android:layout_width="46dp"
+            android:layout_height="46dp"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/bg_circle"
+            android:clickable="true"
+            android:contentDescription="旋转画面"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="⟳"
+            android:textColor="#E6FFFFFF"
+            android:textSize="18sp" />
     </LinearLayout>
 
     <!-- 底部胶囊栏：改成一条细横条，8 个按钮排一行，高度只有原来的一半不到 -->

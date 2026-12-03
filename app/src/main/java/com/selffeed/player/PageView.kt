@@ -34,6 +34,9 @@ class PageView(context: Context) : FrameLayout(context) {
     /** 多格时每格自己的 ☰ 列表按钮（图片才显示） */
     var onCellList: ((Int) -> Unit)? = null
 
+    /** 每格自己的旋转按钮：只转这一格的画面 */
+    var onCellRotate: ((Int) -> Unit)? = null
+
     var paneCount: Int = 0
         private set
 
@@ -59,6 +62,7 @@ class PageView(context: Context) : FrameLayout(context) {
             cell.onFavClick = { onCellFav?.invoke(index) }
             cell.onModeClick = { onCellMode?.invoke(index) }
             cell.onListClick = { onCellList?.invoke(index) }
+            cell.onRotateClick = { onCellRotate?.invoke(index) }
         }
 
         setPaneCount(1)

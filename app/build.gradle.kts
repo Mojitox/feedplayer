@@ -40,6 +40,8 @@ dependencies {
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    // SMB 直连（Windows 共享 / NAS）：SMB1~SMB3 都能连，自带 NTLM 认证
+    implementation("eu.agno3.jcifs:jcifs-ng:2.1.10")
 }
 
 /**

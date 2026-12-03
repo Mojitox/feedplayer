@@ -75,6 +75,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var pool: PlayerPool
     private lateinit var hintView: TextView
     private lateinit var btnFav: ImageButton
+    private lateinit var btnRotate: TextView
     private lateinit var favCountView: TextView
     private lateinit var btnAutoNext: TextView
     private lateinit var btnLock: TextView
@@ -215,6 +216,9 @@ class MainActivity : ComponentActivity() {
     private var queueAppend = false
 
 
+    /** 每一格自己的「画面转 90°」状态；换页/换布局时按格号带过去 */
+    private val cellRotated = BooleanArray(PlayerPool.MAX_PLAYERS)
+
     /** 每一格的「临时队列」：多选出来的视频/图片拼成一圈循环；null = 这一格没在用 */
     private val cellTemp = arrayOfNulls<List<Uri>>(PlayerPool.MAX_PLAYERS)
     private val cellTempPos = IntArray(PlayerPool.MAX_PLAYERS)
@@ -255,7 +259,13 @@ class MainActivity : ComponentActivity() {
     /** 随机池：多选视频/图片加进池子（池子是持久的，顺序每次重洗，不存） */
     private val pickPoolFiles =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            if (uris.isEmpty()) return@registerForActivityResult
+            if (uris.isEmpty()) {
+                // 空池时取消了选择：留一句提示，别回到纯黑屏
+                if (loadPool().isEmpty() && folderScopes.isEmpty()) {
+                    showHint("还没有内容：点「目录」选本地或 SMB")
+                }
+                return@registerForActivityResult
+            }
             val list = loadPool().toMutableList()
             var added = 0
             uris.forEach { uri ->
@@ -343,6 +353,7 @@ class MainActivity : ComponentActivity() {
         pager = findViewById(R.id.pager)
         hintView = findViewById(R.id.tvHint)
         btnFav = findViewById(R.id.btnFav)
+        btnRotate = findViewById(R.id.btnRotate)
         favCountView = findViewById(R.id.tvFavCount)
         btnAutoNext = findViewById(R.id.btnAutoNext)
         btnLock = findViewById(R.id.btnLock)
@@ -473,6 +484,7 @@ class MainActivity : ComponentActivity() {
         // 抽屉把手：点一下展开底栏，再点收起
         btnDrawer.setOnClickListener { toggleBottomBar() }
         btnFav.setOnClickListener { toggleFavorite() }
+        btnRotate.setOnClickListener { toggleCellRotation(0) }
         btnAutoNext.setOnClickListener { toggleAutoNext() }
         btnAutoNext.setOnLongClickListener {
             onAutoNextLongPress()
@@ -496,21 +508,56 @@ class MainActivity : ComponentActivity() {
         if (scopes.isNotEmpty()) {
             folderScopes.clear()
             folderScopes.addAll(scopes)
-            scanScopes(rewash = false)
+            if (poolMode) {
+                // 池子优先：先把现成的内容铺出来播，SMB 放到后台自动同步；
+                // 同步只改池子清单，不碰当前画面，新内容下次重洗/重启生效
+                applyPoolNow()
+                // 先让首帧出画，5 秒后再递归扫目录，别和 4 路开流抢 NAS
+                pager.postDelayed({
+                    if (!isFinishing && !isDestroyed) syncSmbPoolInBackground(scopes)
+                }, 5000L)
+            } else {
+                scanScopes(rewash = false)
+            }
         } else if (poolMode) {
             // 还没选过目录：直接把池子铺出来
             applyPoolNow()
         }
-        if (!poolMode) {
-            // 没有内容就没有随机可言：直接让用户选一组，选完自动洗
+        if (!poolMode && folderScopes.isEmpty()) {
+            // 空池首屏：先让用户挑内容从哪来（本地还是 SMB），别直接甩系统选择器
             pager.postDelayed({
-                if (!poolMode && !isFinishing) {
-                    toast("先选一组要随机播的内容")
-                    runCatching { pickPoolFiles.launch(arrayOf("video/*", "image/*")) }
-                        .onFailure { toast("这个手机上找不到能选文件的应用") }
-                }
-            }, 600L)
+                if (!poolMode && folderScopes.isEmpty() && !isFinishing) showEmptyPicker()
+            }, 450L)
         }
+    }
+
+    /** 空池引导：本地文件 / 本地文件夹 / SMB，三选一 */
+    private fun showEmptyPicker() {
+        showHint("还没有内容：先选本地资源，或连接 SMB")
+        val actions = arrayOf(
+            "本地视频 / 图片（多选）",
+            "本地文件夹（整个目录参与随机）",
+            "SMB 网络（NAS / Windows 共享）"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("还没有内容")
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> runCatching { pickPoolFiles.launch(arrayOf("video/*", "image/*")) }
+                        .onFailure { toast("这个手机上找不到能选文件的应用") }
+                    1 -> startPickFolder()
+                    2 -> {
+                        // 没存过位置就直接进登录表单；存过就先列出来，顶部还有「新增」
+                        if (Smb.servers(this).isEmpty()) {
+                            editSmbServer(null) { server -> browseSmb(server.root) }
+                        } else {
+                            showSmbServers()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("稍后", null)
+            .show()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -721,12 +768,23 @@ class MainActivity : ComponentActivity() {
     /** 上一次「打不开就剔掉」是什么时候，防止一堆坏文件连着把界面刷几十遍 */
     private var lastBrokenFixMs = 0L
 
+    /** 网络临时列表的连败计数：连续 3 条打不开就认为网络断了 */
+    private var smbFailStreak = 0
+    private var smbFailReset: Runnable? = null
+
     /**
      * 池子里的某一条打不开了（文件删了、换手机、SD 卡换路径、授权失效）：
      * 直接从池子里剔掉，然后接着放别的——不然随机到它就是一格黑住。
      */
     private fun onCellBroken(cell: Int, uri: Uri?) {
-        if (uri == null || !poolMode) return
+        if (uri == null) return
+        // 临时铺出来的网络列表（不是随机池）：坏一条就跳下一条，
+        // 但连续坏 3 条就认为网络断了，停下来别空转
+        if (!poolMode && uri.scheme == "smb") {
+            handleSmbBroken(cell, uri)
+            return
+        }
+        if (!poolMode) return
         val key = uri.toString()
         if (!key.startsWith("content://") && !key.startsWith("file://")) return
         if (!loadPool().contains(key)) return
@@ -746,6 +804,89 @@ class MainActivity : ComponentActivity() {
                 applyPoolNow(anchor)
             }
         }
+    }
+
+    /**
+     * 网络临时列表里的 SMB 坏条目：先留 1.5 秒提示，再自动跳下一条。
+     * 连续 3 条都打不开 = NAS / 网络大概率断了，停下提示，避免一路空转。
+     */
+    private fun handleSmbBroken(cell: Int, uri: Uri) {
+        smbFailStreak++
+        if (smbFailStreak >= 3) {
+            smbFailStreak = 0
+            showHint("网络连不上：连续 3 条都打不开，检查 NAS / Wi-Fi 后再试")
+            toast("连续 3 条 SMB 打不开，先停下")
+            return
+        }
+        // 下一条能正常播一阵，就把连败清掉；一直坏就会在 1.5 秒后继续累加。
+        // 窗口盖过 SMB 连接超时（8 秒），连续坏三条来得及累加，正常看一会儿又会清零。
+        smbFailReset?.let { pager.removeCallbacks(it) }
+        val reset = Runnable { smbFailStreak = 0 }
+        smbFailReset = reset
+        pager.postDelayed(reset, 15000L)
+
+        val gen = pageGen
+        val key = uri.toString()
+        cellAt(cell)?.showLabel("这条打不开，1.5 秒后跳下一条")
+        pager.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            // 用户自己滑走了 / 这一格已经换了：别把人拽回去
+            if (gen != pageGen) return@postDelayed
+            val now = pool.itemAt(cell)?.key
+            if (now != key && now != "photo:$key") return@postDelayed
+            skipBrokenNetwork(cell)
+        }, 1500L)
+    }
+
+    /** 坏掉的 SMB 条目：按当前布局强行走下一条（忽略「单条循环」，不然会原地重试） */
+    private fun skipBrokenNetwork(cell: Int) {
+        if (cellTemp.getOrNull(cell) != null) {
+            if ((cellTemp[cell]?.size ?: 0) <= 1) {
+                showHint("这一格的网络队列只有一条，打不开；检查 NAS / 网络")
+                return
+            }
+            advanceTemp(cell)
+            return
+        }
+        if (screenItems != null) {
+            // 四宫格：只换这一格，同格位 +4 绕圈，绝不跨到别人那一列
+            val queue = baseQueue
+            if (queue.size <= 1) {
+                showHint("网络列表里只有这一条，打不开；检查 NAS / 网络")
+                return
+            }
+            val current = pool.itemAt(cell)
+            val idx = if (current == null) -1 else queue.indexOfFirst { it.key == current.key }
+            var next = if (idx >= 0) idx + 4 else cell
+            if (next >= queue.size) next %= 4
+            if (next >= queue.size) next = 0
+            val item = queue[next]
+            if (current != null && item.key == current.key) return
+            cellShown[cell] = item
+            cellPos[cell] = next
+            pool.showItem(cell, item)
+            return
+        }
+        val total = allItems.size
+        if (total <= 1) {
+            showHint("网络列表里只有这一条，打不开；检查 NAS / 网络")
+            return
+        }
+        if (adapter.perPage <= 1) {
+            // 坏条目直接跳，不做平滑滚动（从最后一页绕回第一页会滚很久）
+            val count = adapter.itemCount
+            if (count > 1) jumpToPage((currentPage + 1) % count, false)
+            return
+        }
+        // 双列：这一格换自己那一列的下一行，不动别的格
+        val current = pool.itemAt(cell) ?: return
+        val here = allItems.indexOf(current)
+        if (here < 0) return
+        var next = here + adapter.perPage
+        if (next >= total) next = here % adapter.perPage
+        if (next >= total) next = 0
+        if (next == here) return
+        pool.showItem(cell, allItems[next])
     }
 
     private fun onCellEnded(cell: Int) {
@@ -986,7 +1127,11 @@ class MainActivity : ComponentActivity() {
         if (list.isEmpty()) return null
         val pos = cellTempPos.getOrNull(cell)?.coerceIn(0, list.size - 1) ?: 0
         val uri = list[pos]
-        val mime = runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty()
+        val mime = if (uri.scheme == "smb") {
+            Smb.mimeOf(uri.lastPathSegment.orEmpty())
+        } else {
+            runCatching { contentResolver.getType(uri) }.getOrNull().orEmpty()
+        }
         return if (mime.startsWith("image")) FeedItem.Photo(uri) else FeedItem.Video(uri)
     }
 
@@ -1146,12 +1291,90 @@ class MainActivity : ComponentActivity() {
     /** 多选：拼成这一格的临时循环队列 */
     private fun askReplaceQueue(cell: Int) {
         if (cell !in 0 until PlayerPool.MAX_PLAYERS) return
+        chooseQueueSource(cell, append = false)
+    }
+
+    /** 临时队列从哪来：本机文件选择器、SMB 网络目录，或者现在这个随机池 */
+    private fun chooseQueueSource(cell: Int, append: Boolean) {
+        AlertDialog.Builder(this)
+            .setTitle(if (append) "往临时队列加内容" else "换成临时队列")
+            .setItems(
+                arrayOf("从本机选（可多选）", "从网络（SMB）选…", "从随机池选（多选）")
+            ) { _, which ->
+                when (which) {
+                    0 -> launchLocalQueuePicker(cell, append)
+                    1 -> showSmbServersForTemp(cell, append)
+                    else -> pickQueueFromPool(cell, append)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 直接从现有随机池里勾几条当临时队列，不重新选文件 */
+    private fun pickQueueFromPool(cell: Int, append: Boolean) {
+        val uris = loadPool()
+        if (uris.isEmpty()) {
+            toast("随机池还是空的，先加内容")
+            return
+        }
+        val labels = uris.mapIndexed { index, text ->
+            val uri = Uri.parse(text)
+            val name = displayName(uri)
+            val image = IMAGE_SUFFIX.any { name.lowercase().endsWith(it) } ||
+                (uri.scheme == "smb" && Smb.isImage(name))
+            "${index + 1}. " + (if (image) "🖼 " else "🎬 ") + name
+        }.toTypedArray()
+        val checked = BooleanArray(uris.size)
+        var titleDialog: AlertDialog? = null
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("从随机池选 · 已选 0")
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                checked[which] = isChecked
+                titleDialog?.setTitle("从随机池选 · 已选 ${checked.count { it }}")
+            }
+            .setPositiveButton("加入队列", null)
+            .setNeutralButton("全选", null)
+            .setNegativeButton("取消", null)
+            .create()
+        titleDialog = dialog
+
+        fun refreshTitle() {
+            dialog.setTitle("从随机池选 · 已选 ${checked.count { it }}")
+        }
+
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val picked = uris.filterIndexed { index, _ -> checked[index] }
+                    .map { Uri.parse(it) }
+                if (picked.isEmpty()) {
+                    toast("一条都没选")
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                applyTempPicked(cell, append, picked)
+            }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                val selectAll = checked.any { !it }
+                for (i in checked.indices) checked[i] = selectAll
+                val list = dialog.listView
+                for (i in 0 until list.count) list.setItemChecked(i, selectAll)
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).text = if (selectAll) "清空" else "全选"
+                refreshTitle()
+            }
+        }
+        dialog.show()
+    }
+
+    private fun launchLocalQueuePicker(cell: Int, append: Boolean) {
         replaceQueueCell = cell
-        queueAppend = false
+        queueAppend = append
         runCatching {
             pickCellQueue.launch(arrayOf("video/*", "image/*"))
         }.onFailure {
             replaceQueueCell = -1
+            queueAppend = false
             toast("这个手机上找不到能选文件的应用")
         }
     }
@@ -1201,7 +1424,11 @@ class MainActivity : ComponentActivity() {
         val pos = cellTempPos[cell].coerceIn(0, list.size - 1)
         cellTempPos[cell] = pos
         val uri = list[pos]
-        val mime = contentResolver.getType(uri) ?: ""
+        val mime = if (uri.scheme == "smb") {
+            Smb.mimeOf(uri.lastPathSegment.orEmpty())
+        } else {
+            contentResolver.getType(uri) ?: ""
+        }
         val item: FeedItem = if (mime.startsWith("image")) {
             FeedItem.Photo(uri)
         } else {
@@ -1478,15 +1705,7 @@ class MainActivity : ComponentActivity() {
             toast("这一格还没有临时队列，先用「换成临时队列」建一个")
             return
         }
-        replaceQueueCell = cell
-        queueAppend = true
-        runCatching {
-            pickCellQueue.launch(arrayOf("video/*", "image/*"))
-        }.onFailure {
-            replaceQueueCell = -1
-            queueAppend = false
-            toast("这个手机上找不到能选文件的应用")
-        }
+        chooseQueueSource(cell, append = true)
     }
 
     /** 当前页的第 cell 个格子（改标签、挂回调用） */    private fun cellAt(cell: Int): VideoCell? {
@@ -1857,10 +2076,19 @@ class MainActivity : ComponentActivity() {
         toast("这一格：${modeLabel(next)}")
     }
 
+    /** 只转这一格的画面（视频走 TextureView、图片直接转 ImageView），不动别的格 */
+    private fun toggleCellRotation(index: Int) {
+        if (index !in 0 until PlayerPool.MAX_PLAYERS) return
+        cellRotated[index] = !cellRotated[index]
+        cellAt(index)?.setRotated(cellRotated[index])
+        updateSideButtons()
+    }
+
     /** 单列才有右侧那排（♥ 收藏 + 连播）；多格时都收进每格自己，方向锁/小窗已挪到底栏 */
     private fun syncCellChrome() {
         val visible = if (adapter.perPage == 1) View.VISIBLE else View.GONE
         btnFav.visibility = visible
+        btnRotate.visibility = visible
         favCountView.visibility = visible
         btnAutoNext.visibility = visible
         val sideBarView = findViewById<LinearLayout>(R.id.sideBar)
@@ -1952,6 +2180,8 @@ class MainActivity : ComponentActivity() {
         val mode = globalMode()
         btnAutoNext.text = modeLabel(mode)
         btnAutoNext.setTextColor(if (mode == PlayerPool.MODE_LOOP) off else on)
+        // 单列用的是这一格（第 0 格）的旋转状态
+        btnRotate.setTextColor(if (cellRotated[0]) 0xFFFFD25E.toInt() else on)
         btnLock.text = if (rotationLocked) "锁定" else "自由"
         btnLock.setTextColor(if (rotationLocked) on else off)
         btnPip.text = if (pipEnabled) "小窗" else "全屏"
@@ -2010,6 +2240,8 @@ class MainActivity : ComponentActivity() {
     private fun showFolderMenu() {
         val actions = ArrayList<Pair<String, () -> Unit>>()
         actions.add("＋ 添加文件夹（可连续选多个）" to { startPickFolder() })
+        actions.add("＋ 添加网络文件夹（SMB）" to { showSmbServers() })
+        actions.add("浏览网络（SMB）" to { showSmbServers() })
         if (folderScopes.isNotEmpty()) {
             actions.add("重新扫描（${folderScopes.size} 个文件夹）" to {
                 scanIntoPool = true
@@ -2050,6 +2282,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun folderName(uri: Uri): String {
+        if (uri.scheme == "smb") return Smb.display(uri)
         val seg = uri.lastPathSegment ?: return "未命名"
         val decoded = runCatching { Uri.decode(seg) }.getOrDefault(seg)
         val name = decoded.substringAfterLast(':').substringAfterLast('/')
@@ -2086,6 +2319,334 @@ class MainActivity : ComponentActivity() {
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    // ---------- SMB（Windows 共享 / NAS） ----------
+
+    /** 「目录 → 添加网络文件夹 / 浏览网络」：先列已经存过的网络位置 */
+    private fun showSmbServers() {
+        val servers = Smb.servers(this)
+        val labels = ArrayList<String>()
+        labels.add("＋ 新增网络位置（SMB）")
+        servers.forEach { labels.add("${it.host} / ${it.share}") }
+
+        AlertDialog.Builder(this)
+            .setTitle("网络位置（SMB）")
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which == 0) {
+                    editSmbServer(null) { server -> browseSmb(server.root) }
+                } else {
+                    val server = servers[which - 1]
+                    AlertDialog.Builder(this)
+                        .setTitle("${server.host} / ${server.share}")
+                        .setItems(arrayOf("浏览里面的文件夹", "把共享根加进目录", "删除这个位置")) { _, pick ->
+                            when (pick) {
+                                0 -> browseSmb(server.root)
+                                1 -> addSmbScope(server.root)
+                                2 -> confirmRemoveSmb(server)
+                            }
+                        }
+                        .setNegativeButton("取消", null)
+                        .show()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 填地址 / 共享名 / 账号密码；密码只存这台手机，不上传 */
+    private fun editSmbServer(existing: Smb.Server?, onSaved: (Smb.Server) -> Unit) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(8), dp(22), dp(2))
+        }
+        fun addField(hint: String, value: String, password: Boolean = false): EditText {
+            val et = EditText(this).apply {
+                this.hint = hint
+                setText(value)
+                textSize = 14f
+                if (password) {
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
+            }
+            box.addView(et)
+            return et
+        }
+        // 新增时把上一次填过的整套内容带出来，只改要改的那一项就行
+        val seed = existing ?: Smb.lastUsed(this)
+        val hostView = addField(
+            "地址：192.168.1.2 或 192.168.1.2:445",
+            seed?.let { if (it.port == 445) it.host else "${it.host}:${it.port}" } ?: ""
+        )
+        val shareView = addField("共享名：如 Media（NAS 上共享文件夹的名字）", seed?.share ?: "")
+        val userView = addField("用户名（可空，访客留空）", seed?.user ?: "")
+        val passView = addField("密码（只存本机）", seed?.password ?: "", password = true)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (existing == null) "新增网络位置" else "修改网络位置")
+            .setView(box)
+            .setPositiveButton("保存", null)
+            .setNegativeButton("取消", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val rawHost = hostView.text.toString().trim()
+                if (rawHost.isBlank()) {
+                    toast("地址不能空")
+                    return@setOnClickListener
+                }
+                var host = rawHost
+                var port = 445
+                if (rawHost.count { it == ':' } == 1) {
+                    host = rawHost.substringBefore(':').trim()
+                    port = rawHost.substringAfter(':').toIntOrNull() ?: 445
+                }
+                val share = shareView.text.toString().trim().trim('/')
+                if (share.isBlank()) {
+                    toast("共享名不能空")
+                    return@setOnClickListener
+                }
+                val server = Smb.Server(
+                    host = host,
+                    port = port,
+                    share = share,
+                    user = userView.text.toString().trim(),
+                    password = passView.text.toString()
+                )
+                Smb.upsertServer(this, server)
+                dialog.dismiss()
+                onSaved(server)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun confirmRemoveSmb(server: Smb.Server) {
+        AlertDialog.Builder(this)
+            .setTitle("删除这个网络位置？")
+            .setMessage("只删手机里记的地址和密码，NAS 上的文件不动。")
+            .setPositiveButton("删除") { _, _ ->
+                Smb.removeServer(this, server)
+                toast("已删除")
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 浏览一层 SMB 目录：普通点选，加「多选」按钮批量处理文件夹 / 文件 */
+    private fun browseSmb(dir: Uri) {
+        SmbBrowserDialog(
+            this,
+            dir,
+            onSetDir = { addSmbScope(it) },
+            onPlayFolder = { d, anchor -> playSmbFolder(d, anchor) },
+            onPlayPicked = { dirs, files -> playSmbPicked(dirs, files) },
+            onAddFolders = { dirs -> addSmbScopes(dirs) },
+            onAddToPool = { uris -> addSmbToPool(uris) }
+        ).show()
+    }
+
+    /** 临时队列：从已存的 SMB 位置里挑，或者先新增一个 */
+    private fun showSmbServersForTemp(cell: Int, append: Boolean) {
+        if (cell !in 0 until PlayerPool.MAX_PLAYERS) return
+        val servers = Smb.servers(this)
+        val labels = ArrayList<String>()
+        labels.add("＋ 新增网络位置（SMB）")
+        servers.forEach { labels.add("${it.host} / ${it.share}") }
+
+        AlertDialog.Builder(this)
+            .setTitle(if (append) "追加进临时队列 · 选网络位置" else "临时队列 · 选网络位置")
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which == 0) {
+                    editSmbServer(null) { server -> browseSmbForTemp(server.root, cell, append) }
+                } else {
+                    browseSmbForTemp(servers[which - 1].root, cell, append)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    /** 网络目录 · 临时队列模式：点单条直接进队列，勾文件夹整夹进队列 */
+    private fun browseSmbForTemp(dir: Uri, cell: Int, append: Boolean) {
+        SmbBrowserDialog(
+            this,
+            dir,
+            onSetDir = {},
+            onPlayFolder = { d, anchor -> playSmbFolder(d, anchor) },
+            onPlayPicked = { _, _ -> },
+            onAddFolders = {},
+            onAddToPool = {},
+            tempMode = true,
+            onAddTemp = { dirs, files -> addSmbToTempQueue(cell, append, dirs, files) }
+        ).show()
+    }
+
+    /** 勾了文件夹就递归扫里面的视频/图片，和勾中的单条一起按顺序进临时队列 */
+    private fun addSmbToTempQueue(cell: Int, append: Boolean, dirs: List<Uri>, files: List<Uri>) {
+        if (cell !in 0 until PlayerPool.MAX_PLAYERS) return
+        if (dirs.isEmpty()) {
+            applyTempPicked(cell, append, files)
+            return
+        }
+        showHint("正在扫网络文件夹…")
+        lifecycleScope.launch {
+            val collected = withContext(Dispatchers.IO) {
+                val out = LinkedHashSet<Uri>()
+                dirs.forEach { dir ->
+                    if (out.size >= 400) return@forEach
+                    SmbRepo.listMixed(this@MainActivity, dir, 300).forEach { entry ->
+                        if (out.size < 400) out.add(entry.uri)
+                    }
+                }
+                files.forEach { out.add(it) }
+                out.toList()
+            }
+            hintView.visibility = View.GONE
+            if (isFinishing) return@launch
+            if (collected.isEmpty()) {
+                toast("这些文件夹里没有视频或图片")
+                return@launch
+            }
+            applyTempPicked(cell, append, collected)
+        }
+    }
+
+    private fun applyTempPicked(cell: Int, append: Boolean, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (append) appendTempQueue(cell, uris) else startTempQueue(cell, uris)
+    }
+
+    /** 批量把网络文件夹加进「目录」，一次扫描 */
+    private fun addSmbScopes(dirs: List<Uri>) {
+        var added = 0
+        dirs.forEach { dir ->
+            if (folderScopes.none { it.toString() == dir.toString() }) {
+                folderScopes.add(dir)
+                added++
+            }
+        }
+        if (added > 0) persistScopes()
+        source = Source.FOLDER
+        setTabHighlight()
+        if (added == 0) {
+            toast("这几个文件夹已经在目录里了")
+            return
+        }
+        toast("已加入 $added 个网络文件夹，开始扫描…")
+        scanIntoPool = true
+        scanScopes()
+    }
+
+    /** 多选后只播勾中的这几条（按当前列表顺序） */
+    private fun playSmbUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val items = uris.map { uri ->
+            val name = uri.lastPathSegment.orEmpty()
+            if (Smb.isImage(name)) FeedItem.Photo(uri) else FeedItem.Video(uri)
+        }
+        source = Source.FOLDER
+        setTabHighlight()
+        poolMode = false
+        applyList(items, "没有可播的内容", 0, rawSource = true)
+    }
+
+    /**
+     * 多选里文件夹和文件混着勾：文件夹递归扫（视频+图片），文件直接收，
+     * 铺成一份临时列表播。不写「目录」、不动随机池，纯看不留痕。
+     */
+    private fun playSmbPicked(dirs: List<Uri>, files: List<Uri>) {
+        if (dirs.isEmpty()) {
+            playSmbUris(files)
+            return
+        }
+        showHint(if (dirs.size == 1) "正在扫所选文件夹…" else "正在扫 ${dirs.size} 个文件夹…")
+        lifecycleScope.launch {
+            val issues = ArrayList<VideoRepo.TreeIssue>()
+            val collected = withContext(Dispatchers.IO) {
+                val out = LinkedHashSet<Uri>()
+                dirs.forEach { dir ->
+                    val scan = VideoRepo.scanTree(this@MainActivity, dir, 800)
+                    issues.addAll(scan.issues)
+                    scan.entries.forEach { out.add(it.uri) }
+                }
+                files.forEach { out.add(it) }
+                out.toList()
+            }
+            hintView.visibility = View.GONE
+            if (isFinishing) return@launch
+            if (collected.isEmpty()) {
+                val reason = issues.firstOrNull()?.message
+                toast(if (reason != null) "连不上：$reason" else "所选内容里没有视频或图片")
+                return@launch
+            }
+            val items = collected.map { uri ->
+                val name = uri.lastPathSegment.orEmpty()
+                if (Smb.isImage(name)) FeedItem.Photo(uri) else FeedItem.Video(uri)
+            }.sortedWith { a, b -> VideoRepo.nameCompare(a.displayName, b.displayName) }
+            source = Source.FOLDER
+            setTabHighlight()
+            // 只是看这一次：不写目录、不替换随机池
+            poolMode = false
+            applyList(items, "所选内容里没有视频或图片", 0, rawSource = true)
+            toast("已铺 ${items.size} 条（文件夹 ${dirs.size} 个 + 文件 ${files.size} 个）")
+        }
+    }
+
+    /** 多选后把勾中的文件追加进随机池，不打断当前浏览 */
+    private fun addSmbToPool(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        adoptPoolFromUris(uris.map { it.toString() }, replace = false)
+        poolMode = false
+        val total = loadPool().size
+        toast("已加入随机池 ${uris.size} 条，池里现在共 $total 条")
+    }
+
+    /** 把网络文件夹加进「目录」，跟本地目录一起参与扫描和随机池 */
+    private fun addSmbScope(dir: Uri) {
+        if (folderScopes.none { it.toString() == dir.toString() }) {
+            folderScopes.add(dir)
+            persistScopes()
+        }
+        source = Source.FOLDER
+        setTabHighlight()
+        toast("已加入目录：${Smb.display(dir)}")
+        scanIntoPool = true
+        scanScopes()
+    }
+
+    /** 只铺这一个文件夹（不进递归），点了哪条就从哪条开始 */
+    private fun playSmbFolder(dir: Uri, anchorName: String?) {
+        showHint("正在读文件夹…")
+        lifecycleScope.launch {
+            val entries = withContext(Dispatchers.IO) {
+                runCatching { Smb.list(this@MainActivity, dir) }.getOrNull()
+            }
+            hintView.visibility = View.GONE
+            if (isFinishing) return@launch
+            if (entries == null) {
+                toast("读不到这个文件夹，检查网络")
+                return@launch
+            }
+            val files = entries.filter { !it.isDir && Smb.isMedia(it.name) }
+            if (files.isEmpty()) {
+                toast("这个文件夹里没有视频或图片")
+                return@launch
+            }
+            val items = files
+                .map { entry ->
+                    if (Smb.isImage(entry.name)) FeedItem.Photo(entry.uri) else FeedItem.Video(entry.uri)
+                }
+                .sortedWith { a, b -> VideoRepo.nameCompare(a.displayName, b.displayName) }
+            val anchor = if (anchorName == null) 0 else {
+                items.indexOfFirst { it.displayName == anchorName }.coerceAtLeast(0)
+            }
+            source = Source.FOLDER
+            setTabHighlight()
+            // 浏览网络文件夹就是「看这一个文件夹」，先把随机池让开
+            poolMode = false
+            applyList(items, "这个文件夹里没有视频或图片", anchor, rawSource = true)
+        }
     }
 
     private fun refreshFavButton() {
@@ -2146,28 +2707,29 @@ class MainActivity : ComponentActivity() {
                 if (adapter.perPage >= 2) "播法：${modeLabel(pool.modeAt(index))}"
                 else "播完：${modeLabel(globalMode())}"
             )
-            add(0, idReplace, 3, "换这一格的内容…")
-            val temp = addSubMenu(0, 20, 4, "临时队列")
+            val temp = addSubMenu(0, 20, 3, "临时队列")
             temp.add(0, idTempNew, 0, "换成临时队列…")
             if (hasTemp) {
                 temp.add(0, idTempAppend, 1, "队列里加几条…")
                 temp.add(0, idTempMode, 2, "队列播法：${tempModeLabel(cellTempPlayMode[index])}")
                 temp.add(0, idTempExit, 3, "退出临时内容")
             }
-            add(0, idFrame, 5, "画面：${frameModeLabel()}")
             val speed = addSubMenu(
-                0, 21, 6, "播放速度（${speedLabel(player.playbackParameters.speed)}）"
+                0, 21, 4, "播放速度（${speedLabel(player.playbackParameters.speed)}）"
             )
             speeds.forEachIndexed { i, s -> speed.add(0, idSpeedBase + i, i, speedLabel(s)) }
             speed.add(0, idSpeedDefault, speeds.size, "设为所有视频默认")
-            val more = addSubMenu(0, 22, 7, "更多")
+            // 顶层只留常用 6 项；换内容 / 画面这类低频操作收进「更多」，避免小屏整屏被菜单盖住
+            val more = addSubMenu(0, 22, 5, "更多")
             more.add(0, idRestart, 0, "从头播放")
-            more.add(0, idSharpen, 1, if (Settings.sharpen) "锐化：关" else "锐化：开")
-            more.add(0, idInfo, 2, "视频信息")
-            more.add(0, idOpen, 3, "用其他应用打开")
-            if (adapter.perPage < 4) more.add(0, idVolBright, 4, "音量与亮度")
-            if (adapter.perPage >= 2) more.add(0, idMove, 5, "换位置…")
-            more.add(0, idRemove, 6, "从列表移除")
+            more.add(0, idReplace, 1, "换这一格的内容…")
+            more.add(0, idFrame, 2, "画面：${frameModeLabel()}")
+            more.add(0, idSharpen, 3, if (Settings.sharpen) "锐化：关" else "锐化：开")
+            more.add(0, idInfo, 4, "视频信息")
+            more.add(0, idOpen, 5, "用其他应用打开")
+            if (adapter.perPage < 4) more.add(0, idVolBright, 6, "音量与亮度")
+            if (adapter.perPage >= 2) more.add(0, idMove, 7, "换位置…")
+            more.add(0, idRemove, 8, "从列表移除")
         }
         popup.setOnMenuItemClickListener { mi ->
             val id = mi.itemId
@@ -2684,6 +3246,9 @@ class MainActivity : ComponentActivity() {
         }
         page.onCellMode = { index -> cycleCellMode(index) }
         page.onCellList = { index -> showCellListEditor(index) }
+        page.onCellRotate = { index -> toggleCellRotation(index) }
+        // 换页回来时，每格的旋转状态按格号带回去
+        page.cells.forEachIndexed { index, cell -> cell.setRotated(cellRotated[index]) }
     }
 
     private fun unwirePage(page: PageView) {
@@ -2693,6 +3258,7 @@ class MainActivity : ComponentActivity() {
         page.onCellFav = null
         page.onCellMode = null
         page.onCellList = null
+        page.onCellRotate = null
     }
 
     private fun attachPage(position: Int, attempt: Int = 0) {
@@ -2793,11 +3359,14 @@ class MainActivity : ComponentActivity() {
         }
         showHint(if (scopes.size == 1) "正在扫描文件夹…" else "正在扫描 ${scopes.size} 个文件夹…")
         lifecycleScope.launch {
+            val issues = ArrayList<VideoRepo.TreeIssue>()
             val files = withContext(Dispatchers.IO) {
                 val seen = HashSet<String>()
                 val merged = ArrayList<VideoRepo.TreeEntry>()
                 scopes.forEach { scope ->
-                    VideoRepo.listMixedFromTree(this@MainActivity, scope).forEach { entry ->
+                    val result = VideoRepo.scanTree(this@MainActivity, scope)
+                    issues.addAll(result.issues)
+                    result.entries.forEach { entry ->
                         if (seen.add(entry.uri.toString())) merged.add(entry)
                     }
                 }
@@ -2812,21 +3381,108 @@ class MainActivity : ComponentActivity() {
                 .map { FeedItem.Photo(it.uri) }
             val items = (videos + photos)
                 .sortedWith { a, b -> VideoRepo.nameCompare(a.displayName, b.displayName) }
-            if (rewash && scanIntoPool) {
+
+            // 主动扫目录、或者池子本来就是空的：用这次的扫描结果把池子建起来，
+            // 保证「全部走 SMB」的用户下次开机也有东西可铺
+            if (files.isNotEmpty() && ((rewash && scanIntoPool) || loadPool().isEmpty())) {
                 scanIntoPool = false
-                if (files.isNotEmpty()) {
-                    adoptPoolFromUris(files.map { it.uri.toString() }, replace = true)
-                }
+                adoptPoolFromUris(files.map { it.uri.toString() }, replace = true)
             }
             source = Source.FOLDER
             setTabHighlight()
-            // 开机自动扫：授权失效/文件夹被删时会扫出空，这时别停在一片黑，退回池子
-            if (items.isEmpty() && !rewash && poolMode) {
-                applyPoolNow()
+            hintView.visibility = View.GONE
+
+            if (items.isEmpty()) {
+                if (poolMode) {
+                    // 池子里还有内容：网络目录连不上也不要把画面清空
+                    applyPoolNow()
+                    if (issues.isNotEmpty()) {
+                        toast("目录没连上：${issues.first().message}")
+                    }
+                    return@launch
+                }
+                if (issues.isNotEmpty()) {
+                    val reason = issues.first().message
+                    applyList(emptyList(), "目录没连上：$reason（点「目录 → 重新扫描」再试）", 0, rawSource = true)
+                    showScanIssueDialog(issues)
+                    return@launch
+                }
+                applyList(items, "这些文件夹里没找到视频或图片", 0, rawSource = true)
                 return@launch
             }
             applyList(items, "这些文件夹里没找到视频或图片", 0, rawSource = true)
         }
+    }
+
+    /** 空池 + 目录连不上：把原因摆出来，并给一个「重试」 */
+    private fun showScanIssueDialog(issues: List<VideoRepo.TreeIssue>) {
+        val lines = issues.take(5).joinToString("\n\n") { issue ->
+            val where = if (issue.uri.scheme == "smb") {
+                "SMB · " + Smb.display(issue.uri)
+            } else {
+                folderName(issue.uri)
+            }
+            "• $where\n  ${issue.message}"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("目录没连上")
+            .setMessage(
+                "池子现在是空的，这些目录也没扫到内容：\n\n$lines\n\n" +
+                    "确认 NAS / 电脑开着、手机和它在同一个网络（走 ZeroTier 的话先连上），再试一次。"
+            )
+            .setPositiveButton("重试") { _, _ -> scanScopes(rewash = false) }
+            .setNeutralButton("去目录") { _, _ -> showFolderMenu() }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    /**
+     * 池子优先启动后的后台自动同步：只扫 SMB 目录，本地目录不每次开机递归。
+     * 扫成功的目录才参与「删除」判断；只增删这些目录下的条目，池子里手动加的其他内容不动。
+     * 全程不调用 applyList，不打断当前播放；新内容下次重洗 / 重启生效。
+     */
+    private fun syncSmbPoolInBackground(scopes: List<Uri>) {
+        val smbScopes = scopes.filter { it.scheme == "smb" }
+        if (smbScopes.isEmpty()) return
+        lifecycleScope.launch {
+            val found = LinkedHashSet<String>()
+            val okScopes = ArrayList<Uri>()
+            withContext(Dispatchers.IO) {
+                smbScopes.forEach { scope ->
+                    val result = VideoRepo.scanTree(this@MainActivity, scope)
+                    result.entries.forEach { found.add(it.uri.toString()) }
+                    // 这个根扫得动（哪怕里面是空的）才允许按结果删池子里的旧条目
+                    if (result.issues.isEmpty()) okScopes.add(scope)
+                }
+            }
+            if (okScopes.isEmpty()) return@launch // 全都连不上：池子原样保留
+            val current = loadPool()
+            val kept = current.filter { uri ->
+                if (!uri.startsWith("smb://")) return@filter true
+                val u = runCatching { Uri.parse(uri) }.getOrNull() ?: return@filter true
+                val managed = okScopes.any { scope -> underScope(u, scope) }
+                !managed || uri in found
+            }
+            val additions = found.filter { it !in current }
+            val merged = (kept + additions).distinct()
+            if (merged == current) return@launch
+            savePool(merged)
+            // 不动 poolOrder、不 applyList：当前这一屏继续播
+            if (additions.isNotEmpty()) {
+                toast("SMB 目录已同步：新增 ${additions.size} 条，下次重洗生效")
+            }
+            refreshPoolTab()
+        }
+    }
+
+    /** uri 是否就在这个 SMB 目录下面（按解码后的路径段比，避开空格/中文编码差异） */
+    private fun underScope(uri: Uri, scope: Uri): Boolean {
+        if (!Smb.hostOf(uri).equals(Smb.hostOf(scope), ignoreCase = true)) return false
+        if (Smb.portOf(uri) != Smb.portOf(scope)) return false
+        val a = uri.pathSegments
+        val b = scope.pathSegments
+        if (a.size < b.size) return false
+        return b.indices.all { a[it] == b[it] }
     }
 
     private fun applyList(
@@ -3623,7 +4279,7 @@ class MainActivity : ComponentActivity() {
     private fun decodeImageThumb(uri: Uri): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         runCatching {
-            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            openMediaStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         }
         val w = bounds.outWidth
         val h = bounds.outHeight
@@ -3632,15 +4288,27 @@ class MainActivity : ComponentActivity() {
         while (w / sample > 240 && h / sample > 160) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         val raw = runCatching {
-            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            openMediaStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
         }.getOrNull() ?: return null
         return scaleToThumb(raw)
     }
 
+    /** 池面板/列表要一张图时走这里：SMB 开 jcifs 流，其余走系统的 contentResolver */
+    private fun openMediaStream(uri: Uri): java.io.InputStream? =
+        if (uri.scheme == "smb") {
+            runCatching { Smb.openStream(this, uri) }.getOrNull()
+        } else {
+            contentResolver.openInputStream(uri)
+        }
+
     private fun videoFrameThumb(uri: Uri): Bitmap? {
         val retriever = MediaMetadataRetriever()
         return try {
-            retriever.setDataSource(this, uri)
+            if (uri.scheme == "smb") {
+                retriever.setDataSource(SmbMediaDataSource(this, uri))
+            } else {
+                retriever.setDataSource(this, uri)
+            }
             val frame = retriever.getFrameAtTime(
                 1_000_000L,
                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC

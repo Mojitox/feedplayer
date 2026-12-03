@@ -22,16 +22,31 @@ object VideoRepo {
     /** 目录里的一条文件：视频或图片，dir 用来把同一目录的图片攒成一组（图片） */
     data class TreeEntry(val name: String, val uri: Uri, val mime: String, val dir: String)
 
+    /** 某个目录扫不动的原因（连不上、授权失效），用来给用户一句能看懂的话 */
+    data class TreeIssue(val uri: Uri, val message: String)
+
+    data class TreeScan(val entries: List<TreeEntry>, val issues: List<TreeIssue>)
+
     /**
      * 递归扫目录，视频和图片一起收（图片上限 800 张，防一个相册目录把列表撑爆）。
-     * 以前只收视频（video 这一大类），所以「目录」这条路永远看不到图；现在两种混着来。
+     * 扫不动的目录把原因带回去，别只给一个「没找到」。
      */
-    fun listMixedFromTree(context: Context, treeUri: Uri, imageLimit: Int = 800): List<TreeEntry> {
-        val root = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
+    fun scanTree(context: Context, treeUri: Uri, imageLimit: Int = 800): TreeScan {
+        if (treeUri.scheme == "smb") {
+            return SmbRepo.scan(context, treeUri, imageLimit)
+        }
+        val root = runCatching { DocumentFile.fromTreeUri(context, treeUri) }.getOrNull()
+            ?: return TreeScan(
+                emptyList(),
+                listOf(TreeIssue(treeUri, "目录授权失效，需要重新选一次这个文件夹"))
+            )
         val out = ArrayList<TreeEntry>()
         walkMixed(root, out, 0, imageLimit, IntArray(1))
-        return out
+        return TreeScan(out, emptyList())
     }
+
+    fun listMixedFromTree(context: Context, treeUri: Uri, imageLimit: Int = 800): List<TreeEntry> =
+        scanTree(context, treeUri, imageLimit).entries
 
     private fun walkMixed(
         dir: DocumentFile,
